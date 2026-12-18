@@ -145,17 +145,15 @@ DECLARE
     v_fee_structure_id uuid;
     v_academic_year_id uuid;
 BEGIN
-    -- Current academic year নিন
-    SELECT id INTO v_academic_year_id
-    FROM public.academic_years
-    WHERE is_current = true
-    LIMIT 1;
-
+    -- ছাত্রের নিজস্ব শিক্ষাবর্ষ ব্যবহার করুন
+    v_academic_year_id := NEW.academic_year_id;
+    
     IF v_academic_year_id IS NULL THEN
+        RAISE WARNING 'Student % has no academic_year_id, skipping auto-assign', NEW.id;
         RETURN NEW;
     END IF;
 
-    -- Class অনুযায়ী fee structure খুঁজুন
+    -- সেই বছরের ক্লাসের ফি স্ট্রাকচার খুঁজুন
     SELECT id INTO v_fee_structure_id
     FROM public.fee_structures
     WHERE class_id = NEW.class_id
@@ -164,26 +162,23 @@ BEGIN
     LIMIT 1;
 
     IF v_fee_structure_id IS NULL THEN
+        RAISE WARNING 'No fee structure found for class % in year %', 
+            NEW.class_id, v_academic_year_id;
         RETURN NEW;
     END IF;
 
-    -- Fee structure assign করুন
+    -- Assignment তৈরি করুন
     INSERT INTO public.fee_student_assignments (
-        student_id,
-        fee_structure_id,
-        academic_year_id,
-        assigned_date,
-        effective_from,
-        effective_to,
-        is_active,
-        notes
+        student_id, fee_structure_id, academic_year_id,
+        assigned_date, effective_from, effective_to,
+        is_active, notes
     ) VALUES (
         NEW.id,
         v_fee_structure_id,
         v_academic_year_id,
         CURRENT_DATE,
-        CURRENT_DATE,
-        NULL,
+        (SELECT start_date FROM public.academic_years WHERE id = v_academic_year_id),
+        (SELECT end_date FROM public.academic_years WHERE id = v_academic_year_id),
         true,
         'Auto-assigned on student creation'
     )
@@ -192,7 +187,6 @@ BEGIN
 
     RETURN NEW;
 EXCEPTION WHEN OTHERS THEN
-    -- কোনো error হলে student creation আটকাবে না
     RAISE WARNING 'auto_assign_fee_structure failed for student %: %', NEW.id, SQLERRM;
     RETURN NEW;
 END;
@@ -1296,6 +1290,64 @@ $$;
 ALTER FUNCTION "public"."carry_forward_due"() OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."cleanup_dues_on_structure_delete"() RETURNS "trigger"
+    LANGUAGE "plpgsql"
+    AS $$
+BEGIN
+    -- স্ট্রাকচার ডিলিট হলে সংশ্লিষ্ট অ্যাসাইনমেন্টের বকেয়া ডিলিট করুন
+    DELETE FROM public.student_fee_dues
+    WHERE student_id IN (
+        SELECT student_id FROM public.fee_student_assignments 
+        WHERE fee_structure_id = OLD.id
+    )
+    AND academic_year_id = OLD.academic_year_id
+    AND status != 'paid';  -- paid বকেয়া ডিলিট করবেন না (আইনি কারণ)
+    
+    -- অ্যাসাইনমেন্ট নিষ্ক্রিয় করুন
+    UPDATE public.fee_student_assignments
+    SET is_active = false, effective_to = CURRENT_DATE, updated_at = NOW()
+    WHERE fee_structure_id = OLD.id AND is_active = true;
+    
+    RETURN OLD;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."cleanup_dues_on_structure_delete"() OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."cleanup_dues_on_structure_update"() RETURNS "trigger"
+    LANGUAGE "plpgsql"
+    AS $$
+BEGIN
+    -- শুধুমাত্র গুরুত্বপূর্ণ ফিল্ড পরিবর্তন হলে (যেমন is_active বা amounts)
+    IF (OLD.is_active IS DISTINCT FROM NEW.is_active) OR 
+       (OLD.academic_year_id IS DISTINCT FROM NEW.academic_year_id) THEN
+        
+        -- পুরোনো pending/partial বকেয়া ডিলিট করুন
+        DELETE FROM public.student_fee_dues
+        WHERE student_id IN (
+            SELECT student_id FROM public.fee_student_assignments 
+            WHERE fee_structure_id = OLD.id
+        )
+        AND academic_year_id = OLD.academic_year_id
+        AND status != 'paid';
+        
+        -- যদি স্ট্রাকচার inactive হয়ে যায়, তবে অ্যাসাইনমেন্টও নিষ্ক্রিয় করুন
+        IF NEW.is_active = false THEN
+            UPDATE public.fee_student_assignments
+            SET is_active = false, effective_to = CURRENT_DATE, updated_at = NOW()
+            WHERE fee_structure_id = OLD.id AND is_active = true;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."cleanup_dues_on_structure_update"() OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."create_balance_sheet_account"("p_account_name" character varying, "p_account_category" character varying, "p_opening_balance" numeric DEFAULT 0, "p_account_number" character varying DEFAULT NULL::character varying, "p_bank_name" character varying DEFAULT NULL::character varying, "p_branch_name" character varying DEFAULT NULL::character varying, "p_notes" "text" DEFAULT NULL::"text") RETURNS "jsonb"
     LANGUAGE "plpgsql" SECURITY DEFINER
     SET "search_path" TO 'public'
@@ -2208,6 +2260,498 @@ $$;
 ALTER FUNCTION "public"."edit_inventory_purchase"("p_purchase_id" "uuid", "p_supplier_id" "uuid", "p_purchase_date" "text", "p_narration" "text", "p_status" "text", "p_items" "jsonb") OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."execute_carry_forward"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_student_ids" "uuid"[] DEFAULT NULL::"uuid"[]) RETURNS "jsonb"
+    LANGUAGE "plpgsql"
+    AS $$
+DECLARE
+  v_result jsonb := '[]'::jsonb;
+  v_invoice RECORD;
+  v_created_count int := 0;
+  v_skipped_count int := 0;
+  v_log_id uuid;
+  v_target_start_date date;
+  v_student_filter text;
+BEGIN
+  -- Target year-এর start_date
+  SELECT start_date INTO v_target_start_date
+  FROM public.academic_years
+  WHERE id = p_target_year_id;
+  
+  IF v_target_start_date IS NULL THEN
+    RAISE EXCEPTION 'Target academic year not found: %', p_target_year_id;
+  END IF;
+  
+  -- Log শুরু
+  INSERT INTO public.year_rollover_log
+    (source_year_id, target_year_id, step, status, detail)
+  VALUES
+    (p_source_year_id, p_target_year_id, 'carry_forward', 'running',
+     jsonb_build_object('started_at', now()))
+  RETURNING id INTO v_log_id;
+  
+  -- Student filter তৈরি
+  IF p_student_ids IS NOT NULL AND array_length(p_student_ids, 1) > 0 THEN
+    v_student_filter := 'AND fi.student_id = ANY(' || quote_literal(p_student_ids) || '::uuid[])';
+  ELSE
+    v_student_filter := '';
+  END IF;
+  
+  -- প্রতিটি due invoice-এর জন্য carry-forward তৈরি
+  FOR v_invoice IN
+    EXECUTE format('
+      SELECT 
+        fi.id,
+        fi.student_id,
+        fi.academic_year_id,
+        fi.due_amount,
+        fi.month
+      FROM public.fee_invoices fi
+      WHERE fi.academic_year_id = %L
+        AND fi.due_amount > 0
+        AND fi.status != ''paid''
+        AND fi.is_carry_forward = false
+        %s
+        AND fi.student_id IN (
+          SELECT id FROM public.students 
+          WHERE academic_year_id = %L
+          AND status = ''active''
+        )
+    ', p_source_year_id, v_student_filter, p_source_year_id)
+  LOOP
+    BEGIN
+      INSERT INTO public.fee_invoices
+        (student_id, academic_year_id, month, amount, total, due_amount, status,
+         due_date, is_carry_forward, source_invoice_id)
+      VALUES (
+        v_invoice.student_id,
+        p_target_year_id,
+        0,  -- carry-forward মাস
+        v_invoice.due_amount,
+        v_invoice.due_amount,
+        v_invoice.due_amount,
+        'pending',
+        v_target_start_date + INTERVAL '15 days',
+        true,
+        v_invoice.id
+      )
+      ON CONFLICT (source_invoice_id) DO NOTHING;
+      
+      v_created_count := v_created_count + 1;
+      
+      v_result := v_result || jsonb_build_object(
+        'student_id', v_invoice.student_id,
+        'source_invoice_id', v_invoice.id,
+        'amount', v_invoice.due_amount,
+        'status', 'created'
+      );
+      
+    EXCEPTION WHEN OTHERS THEN
+      v_skipped_count := v_skipped_count + 1;
+      v_result := v_result || jsonb_build_object(
+        'student_id', v_invoice.student_id,
+        'source_invoice_id', v_invoice.id,
+        'error', SQLERRM,
+        'status', 'skipped'
+      );
+    END;
+  END LOOP;
+  
+  -- Log আপডেট
+  UPDATE public.year_rollover_log
+  SET status = 'completed',
+      detail = jsonb_build_object(
+        'created_count', v_created_count,
+        'skipped_count', v_skipped_count,
+        'completed_at', now(),
+        'results', v_result
+      )
+  WHERE id = v_log_id;
+  
+  RETURN jsonb_build_object(
+    'success', true,
+    'log_id', v_log_id,
+    'created_count', v_created_count,
+    'skipped_count', v_skipped_count,
+    'details', v_result
+  );
+END;
+$$;
+
+
+ALTER FUNCTION "public"."execute_carry_forward"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_student_ids" "uuid"[]) OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."execute_finance_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_account_ids" "uuid"[] DEFAULT NULL::"uuid"[]) RETURNS "jsonb"
+    LANGUAGE "plpgsql"
+    AS $$
+DECLARE
+  v_result jsonb := '[]'::jsonb;
+  v_account RECORD;
+  v_target_start date;
+  v_source_name text;
+  v_target_name text;
+  v_voucher_no text;
+  v_created int := 0;
+  v_skipped int := 0;
+  v_log_id uuid;
+BEGIN
+  SELECT start_date INTO v_target_start
+  FROM public.financial_years WHERE id = p_target_year_id;
+  
+  SELECT year_name INTO v_source_name FROM public.financial_years WHERE id = p_source_year_id;
+  SELECT year_name INTO v_target_name FROM public.financial_years WHERE id = p_target_year_id;
+  
+  IF v_target_start IS NULL THEN
+    RAISE EXCEPTION 'Target financial year not found';
+  END IF;
+  
+  -- Log শুরু
+  INSERT INTO public.year_rollover_log
+    (source_year_id, target_year_id, step, status, detail)
+  VALUES
+    (p_source_year_id, p_target_year_id, 'finance_rollover', 'running',
+     jsonb_build_object('started_at', now()))
+  RETURNING id INTO v_log_id;
+  
+  -- প্রতিটি অ্যাকাউন্টের জন্য opening voucher তৈরি
+  FOR v_account IN
+    SELECT id, account_name, current_balance, account_category
+    FROM public.financial_accounts
+    WHERE is_active = true
+      AND (p_account_ids IS NULL OR id = ANY(p_account_ids))
+  LOOP
+    BEGIN
+      -- শুধু balance sheet accounts এর জন্য opening voucher
+      IF v_account.current_balance IS NOT NULL AND v_account.current_balance != 0 THEN
+        -- চেক করুন এই বছরে already opening voucher আছে কি না
+        IF NOT EXISTS (
+          SELECT 1 FROM public.vouchers
+          WHERE financial_account_id = v_account.id
+            AND voucher_date = v_target_start
+            AND narration LIKE 'Opening Balance%'
+        ) THEN
+          -- নতুন voucher number তৈরি
+          v_voucher_no := 'OB-' || EXTRACT(YEAR FROM v_target_start)::text || '-' || 
+                          LPAD((SELECT COUNT(*) + 1 FROM public.vouchers WHERE voucher_date = v_target_start)::text, 4, '0');
+          
+          INSERT INTO public.vouchers
+            (voucher_no, voucher_type, voucher_date, financial_account_id, 
+             total_amount, paid_to_received_from, reference_no, narration)
+          VALUES (
+            v_voucher_no,
+            CASE WHEN v_account.current_balance > 0 THEN 'receipt' ELSE 'payment' END,
+            v_target_start,
+            v_account.id,
+            ABS(v_account.current_balance),
+            'Opening Balance — ' || v_source_name,
+            'OPENING-' || v_target_name,
+            'Opening Balance for ' || v_target_name || ' (from ' || v_source_name || ')'
+          );
+          
+          v_created := v_created + 1;
+          v_result := v_result || jsonb_build_object(
+            'account_id', v_account.id,
+            'account_name', v_account.account_name,
+            'balance', v_account.current_balance,
+            'voucher_no', v_voucher_no,
+            'status', 'created'
+          );
+        ELSE
+          v_skipped := v_skipped + 1;
+          v_result := v_result || jsonb_build_object(
+            'account_id', v_account.id,
+            'account_name', v_account.account_name,
+            'status', 'already_exists'
+          );
+        END IF;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_skipped := v_skipped + 1;
+      v_result := v_result || jsonb_build_object(
+        'account_id', v_account.id,
+        'account_name', v_account.account_name,
+        'error', SQLERRM,
+        'status', 'failed'
+      );
+    END;
+  END LOOP;
+  
+  -- Log আপডেট
+  UPDATE public.year_rollover_log
+  SET status = 'completed',
+      detail = jsonb_build_object(
+        'created', v_created,
+        'skipped', v_skipped,
+        'completed_at', now(),
+        'results', v_result
+      )
+  WHERE id = v_log_id;
+  
+  -- Source year ক্লোজড চিহ্নিত করুন
+  UPDATE public.financial_years
+  SET is_closed = true, closed_at = now()
+  WHERE id = p_source_year_id;
+  
+  RETURN jsonb_build_object(
+    'success', true,
+    'log_id', v_log_id,
+    'created', v_created,
+    'skipped', v_skipped,
+    'details', v_result
+  );
+END;
+$$;
+
+
+ALTER FUNCTION "public"."execute_finance_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_account_ids" "uuid"[]) OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."execute_inventory_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_item_ids" "uuid"[] DEFAULT NULL::"uuid"[]) RETURNS "jsonb"
+    LANGUAGE "plpgsql"
+    AS $$
+DECLARE
+  v_result jsonb := '[]'::jsonb;
+  v_item RECORD;
+  v_created int := 0;
+  v_skipped int := 0;
+  v_target_start_date date;
+  v_log_id uuid;
+BEGIN
+  SELECT start_date INTO v_target_start_date
+  FROM public.academic_years WHERE id = p_target_year_id;
+  
+  IF v_target_start_date IS NULL THEN
+    RAISE EXCEPTION 'Target academic year not found';
+  END IF;
+  
+  -- Log শুরু
+  INSERT INTO public.year_rollover_log
+    (source_year_id, target_year_id, step, status, detail)
+  VALUES
+    (p_source_year_id, p_target_year_id, 'inventory_rollover', 'running',
+     jsonb_build_object('started_at', now()))
+  RETURNING id INTO v_log_id;
+  
+  -- প্রতিটি আইটেমের জন্য opening movement তৈরি
+  FOR v_item IN
+    SELECT id, name, current_stock, purchase_price
+    FROM public.inventory_items
+    WHERE is_active = true
+      AND current_stock > 0
+      AND (p_item_ids IS NULL OR id = ANY(p_item_ids))
+  LOOP
+    BEGIN
+      -- চেক করুন এই আইটেমের জন্য এই বছরে opening movement আছে কি না
+      IF NOT EXISTS (
+        SELECT 1 FROM public.inventory_stock_movements
+        WHERE item_id = v_item.id
+          AND academic_year_id = p_target_year_id
+          AND movement_type = 'opening'
+      ) THEN
+        INSERT INTO public.inventory_stock_movements
+          (item_id, academic_year_id, movement_type, quantity, unit_cost, 
+           movement_date, notes)
+        VALUES (
+          v_item.id,
+          p_target_year_id,
+          'opening',
+          v_item.current_stock,
+          v_item.purchase_price,
+          v_target_start_date,
+          'Opening stock for academic year ' || (SELECT year_name FROM public.academic_years WHERE id = p_target_year_id)
+        );
+        
+        v_created := v_created + 1;
+        v_result := v_result || jsonb_build_object(
+          'item_id', v_item.id,
+          'item_name', v_item.name,
+          'stock', v_item.current_stock,
+          'status', 'created'
+        );
+      ELSE
+        v_skipped := v_skipped + 1;
+        v_result := v_result || jsonb_build_object(
+          'item_id', v_item.id,
+          'item_name', v_item.name,
+          'status', 'already_exists'
+        );
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_skipped := v_skipped + 1;
+      v_result := v_result || jsonb_build_object(
+        'item_id', v_item.id,
+        'item_name', v_item.name,
+        'error', SQLERRM,
+        'status', 'failed'
+      );
+    END;
+  END LOOP;
+  
+  -- Log আপডেট
+  UPDATE public.year_rollover_log
+  SET status = 'completed',
+      detail = jsonb_build_object(
+        'created', v_created,
+        'skipped', v_skipped,
+        'completed_at', now(),
+        'results', v_result
+      )
+  WHERE id = v_log_id;
+  
+  RETURN jsonb_build_object(
+    'success', true,
+    'log_id', v_log_id,
+    'created', v_created,
+    'skipped', v_skipped,
+    'details', v_result
+  );
+END;
+$$;
+
+
+ALTER FUNCTION "public"."execute_inventory_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_item_ids" "uuid"[]) OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."execute_promotion_and_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_student_ids" "uuid"[], "p_promoted_class_ids" "jsonb" DEFAULT '{}'::"jsonb") RETURNS "jsonb"
+    LANGUAGE "plpgsql"
+    AS $$
+DECLARE
+  v_result jsonb := '[]'::jsonb;
+  v_student RECORD;
+  v_new_class_id uuid;
+  v_due_amount numeric;
+  v_enrollment_id uuid;
+  v_invoice_created boolean;
+  v_created_enrollments int := 0;
+  v_created_invoices int := 0;
+  v_skipped int := 0;
+  v_log_id uuid;
+  v_target_start_date date;
+BEGIN
+  SELECT start_date INTO v_target_start_date
+  FROM public.academic_years WHERE id = p_target_year_id;
+  
+  -- Log শুরু
+  INSERT INTO public.year_rollover_log
+    (source_year_id, target_year_id, step, status, detail)
+  VALUES
+    (p_source_year_id, p_target_year_id, 'promotion_and_fees', 'running',
+     jsonb_build_object('started_at', now(), 'student_count', array_length(p_student_ids, 1)))
+  RETURNING id INTO v_log_id;
+  
+  -- প্রতিটি ছাত্রের জন্য
+  FOR v_student IN
+    SELECT s.id, s.name, s.class_id, s.section_id, s.class_roll
+    FROM public.students s
+    WHERE s.id = ANY(p_student_ids)
+  LOOP
+    BEGIN
+      -- নতুন ক্লাস নির্ধারণ: p_promoted_class_ids-এ থাকলে সেটি, নাহলে পুরোনো ক্লাস
+      v_new_class_id := COALESCE(
+        (p_promoted_class_ids->>v_student.id::text)::uuid,
+        v_student.class_id
+      );
+      
+      -- ১. Enrollment তৈরি (২০২৭ এর জন্য)
+      INSERT INTO public.student_enrollments
+        (student_id, academic_year_id, class_id, section_id, roll_no, enrollment_status, enrolled_on)
+      VALUES (
+        v_student.id,
+        p_target_year_id,
+        v_new_class_id,
+        v_student.section_id,
+        v_student.class_roll,
+        'active',
+        v_target_start_date
+      )
+      ON CONFLICT (student_id, academic_year_id) DO NOTHING
+      RETURNING id INTO v_enrollment_id;
+      
+      IF v_enrollment_id IS NOT NULL THEN
+        v_created_enrollments := v_created_enrollments + 1;
+      END IF;
+      
+      -- ২. মোট বকেয়া বের করুন
+      SELECT COALESCE(SUM(due_amount), 0) INTO v_due_amount
+      FROM public.student_fee_dues
+      WHERE student_id = v_student.id
+        AND academic_year_id = p_source_year_id
+        AND due_amount > 0;
+      
+      -- ৩. বকেয়া > ০ হলে carry-forward invoice তৈরি
+      IF v_due_amount > 0 THEN
+        -- চেক করুন এই ছাত্রের জন্য এই source_year_id থেকে carry-forward invoice আছে কি না
+        IF NOT EXISTS (
+          SELECT 1 FROM public.fee_invoices
+          WHERE student_id = v_student.id
+            AND academic_year_id = p_target_year_id
+            AND is_carry_forward = true
+        ) THEN
+          INSERT INTO public.fee_invoices
+            (student_id, academic_year_id, month, amount, total, due_amount, status,
+             due_date, is_carry_forward, source_invoice_id)
+          VALUES (
+            v_student.id,
+            p_target_year_id,
+            0,
+            v_due_amount,
+            v_due_amount,
+            v_due_amount,
+            'pending',
+            v_target_start_date + INTERVAL '15 days',
+            true,
+            NULL  -- source_invoice_id (যদি একাধিক due invoice থাকে তবে NULL)
+          );
+          v_created_invoices := v_created_invoices + 1;
+        END IF;
+      END IF;
+      
+      v_result := v_result || jsonb_build_object(
+        'student_id', v_student.id,
+        'student_name', v_student.name,
+        'enrollment_created', v_enrollment_id IS NOT NULL,
+        'due_amount', v_due_amount,
+        'invoice_created', v_due_amount > 0,
+        'new_class_id', v_new_class_id
+      );
+      
+    EXCEPTION WHEN OTHERS THEN
+      v_skipped := v_skipped + 1;
+      v_result := v_result || jsonb_build_object(
+        'student_id', v_student.id,
+        'student_name', v_student.name,
+        'error', SQLERRM
+      );
+    END;
+  END LOOP;
+  
+  -- Log আপডেট
+  UPDATE public.year_rollover_log
+  SET status = 'completed',
+      detail = jsonb_build_object(
+        'created_enrollments', v_created_enrollments,
+        'created_invoices', v_created_invoices,
+        'skipped', v_skipped,
+        'completed_at', now(),
+        'results', v_result
+      )
+  WHERE id = v_log_id;
+  
+  RETURN jsonb_build_object(
+    'success', true,
+    'log_id', v_log_id,
+    'created_enrollments', v_created_enrollments,
+    'created_invoices', v_created_invoices,
+    'skipped', v_skipped,
+    'details', v_result
+  );
+END;
+$$;
+
+
+ALTER FUNCTION "public"."execute_promotion_and_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_student_ids" "uuid"[], "p_promoted_class_ids" "jsonb") OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."fee_structure_version_trigger"() RETURNS "trigger"
     LANGUAGE "plpgsql" SECURITY DEFINER
     AS $$
@@ -2925,45 +3469,28 @@ CREATE OR REPLACE FUNCTION "public"."generate_monthly_dues_for_all"() RETURNS "j
     LANGUAGE "plpgsql" SECURITY DEFINER
     AS $$
 DECLARE
-    v_academic_year_id UUID;
+    v_current_month TEXT;
     v_student RECORD;
-    v_result JSONB := '[]'::JSONB;
-    v_count INT := 0;
+    v_processed INT := 0;
+    v_skipped INT := 0;
     v_errors JSONB := '[]'::JSONB;
-    v_next_month TEXT;
 BEGIN
-    -- Get current academic year
-    SELECT id INTO v_academic_year_id
-    FROM public.academic_years
-    WHERE is_current = TRUE
-    LIMIT 1;
+    v_current_month := TO_CHAR(CURRENT_DATE, 'YYYY-MM');
     
-    IF v_academic_year_id IS NULL THEN
-        RAISE EXCEPTION 'No current academic year found';
-    END IF;
-    
-    -- Calculate next month
-    v_next_month := TO_CHAR(CURRENT_DATE + INTERVAL '1 month', 'YYYY-MM');
-    
-    -- Loop through all active students
-    FOR v_student IN
-        SELECT id, student_id, name
-        FROM public.students
-        WHERE status = 'active'
+    FOR v_student IN 
+        SELECT s.id, s.student_id, s.name, s.academic_year_id
+        FROM public.students s
+        WHERE s.status = 'active'
+          AND s.academic_year_id IS NOT NULL
     LOOP
         BEGIN
+            -- প্রতিটি ছাত্রের নিজস্ব শিক্ষাবর্ষ ব্যবহার
             PERFORM public.generate_dues_from_structure(
                 v_student.id,
-                v_academic_year_id,
-                v_next_month
+                v_student.academic_year_id,
+                v_current_month
             );
-            
-            v_count := v_count + 1;
-            v_result := v_result || jsonb_build_object(
-                'student_id', v_student.student_id,
-                'name', v_student.name,
-                'status', 'success'
-            );
+            v_processed := v_processed + 1;
         EXCEPTION WHEN OTHERS THEN
             v_errors := v_errors || jsonb_build_object(
                 'student_id', v_student.student_id,
@@ -2974,11 +3501,10 @@ BEGIN
     END LOOP;
     
     RETURN jsonb_build_object(
-        'total_students', v_count,
-        'success_count', v_count - jsonb_array_length(v_errors),
-        'error_count', jsonb_array_length(v_errors),
-        'errors', v_errors,
-        'details', v_result
+        'month', v_current_month,
+        'processed', v_processed,
+        'skipped', v_skipped,
+        'errors', v_errors
     );
 END;
 $$;
@@ -3181,6 +3707,56 @@ $$;
 
 
 ALTER FUNCTION "public"."generate_monthly_salary_balances"() OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."generate_one_time_fees_on_admission"() RETURNS "trigger"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    AS $$
+DECLARE
+    v_structure_id UUID;
+    v_category RECORD;
+    v_month_str TEXT;
+BEGIN
+    SELECT id INTO v_structure_id
+    FROM public.fee_structures
+    WHERE class_id = NEW.class_id
+      AND academic_year_id = NEW.academic_year_id
+      AND is_active = true
+    LIMIT 1;
+
+    IF v_structure_id IS NULL THEN
+        RETURN NEW;
+    END IF;
+
+    -- শুধু one_time ক্যাটাগরি
+    FOR v_category IN 
+        SELECT fsi.category_id, fsi.amount, fc.name
+        FROM public.fee_structure_items fsi
+        JOIN public.fee_categories fc ON fc.id = fsi.category_id
+        WHERE fsi.fee_structure_id = v_structure_id
+          AND fc.frequency = 'one_time'
+    LOOP
+        v_month_str := TO_CHAR(COALESCE(NEW.admission_date, CURRENT_DATE), 'YYYY-MM');
+
+        INSERT INTO public.student_fee_dues (
+            student_id, category_id, academic_year_id, month,
+            expected_amount, paid_amount, due_amount,
+            status, due_date, is_advance, created_at, updated_at
+        ) VALUES (
+            NEW.id, v_category.category_id, NEW.academic_year_id, v_month_str,
+            v_category.amount, 0, v_category.amount,
+            'pending', COALESCE(NEW.admission_date, CURRENT_DATE),
+            false, NOW(), NOW()
+        )
+        ON CONFLICT (student_id, category_id, month, academic_year_id) DO NOTHING;
+    END LOOP;
+
+    RETURN NEW;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."generate_one_time_fees_on_admission"() OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."generate_receipt_number"("p_prefix" character varying DEFAULT 'P'::character varying) RETURNS character varying
@@ -5441,6 +6017,315 @@ $$;
 ALTER FUNCTION "public"."prevent_role_escalation"() OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."preview_carry_forward"("p_source_year_id" "uuid", "p_target_year_id" "uuid") RETURNS "jsonb"
+    LANGUAGE "plpgsql" STABLE
+    AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  SELECT jsonb_build_object(
+    'source_year', (SELECT year_name FROM public.academic_years WHERE id = p_source_year_id),
+    'target_year', (SELECT year_name FROM public.academic_years WHERE id = p_target_year_id),
+    'total_students_with_due', (
+      SELECT COUNT(DISTINCT sfd.student_id)
+      FROM public.student_fee_dues sfd
+      WHERE sfd.academic_year_id = p_source_year_id
+        AND sfd.due_amount > 0
+        AND sfd.student_id IN (
+          SELECT id FROM public.students 
+          WHERE academic_year_id = p_source_year_id 
+          AND status = 'active'
+        )
+    ),
+    'total_due_amount', (
+      SELECT COALESCE(SUM(sfd.due_amount), 0)
+      FROM public.student_fee_dues sfd
+      WHERE sfd.academic_year_id = p_source_year_id
+        AND sfd.due_amount > 0
+        AND sfd.student_id IN (
+          SELECT id FROM public.students 
+          WHERE academic_year_id = p_source_year_id 
+          AND status = 'active'
+        )
+    ),
+    'students_with_dues', (
+      SELECT jsonb_agg(jsonb_build_object(
+        'student_id', s.id,
+        'student_name', s.name,
+        'class_name', c.name,
+        'total_due', (SELECT SUM(sfd2.due_amount) FROM public.student_fee_dues sfd2 
+                      WHERE sfd2.student_id = s.id AND sfd2.academic_year_id = p_source_year_id),
+        'status', s.status
+      ))
+      FROM public.students s
+      LEFT JOIN public.classes c ON c.id = s.class_id
+      WHERE s.academic_year_id = p_source_year_id
+        AND s.status = 'active'
+        AND EXISTS (
+          SELECT 1 FROM public.student_fee_dues sfd3
+          WHERE sfd3.student_id = s.id 
+            AND sfd3.academic_year_id = p_source_year_id
+            AND sfd3.due_amount > 0
+        )
+    ),
+    'excluded_students', (
+      SELECT jsonb_agg(jsonb_build_object(
+        'student_id', s.id,
+        'student_name', s.name,
+        'status', s.status
+      ))
+      FROM public.students s
+      WHERE s.academic_year_id = p_source_year_id
+        AND s.status != 'active'
+    )
+  ) INTO v_result;
+  
+  RETURN v_result;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."preview_carry_forward"("p_source_year_id" "uuid", "p_target_year_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."preview_finance_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid") RETURNS "jsonb"
+    LANGUAGE "plpgsql" STABLE
+    AS $$
+DECLARE
+  v_source_start date;
+  v_source_end date;
+  v_target_start date;
+  v_result jsonb;
+BEGIN
+  SELECT start_date, end_date INTO v_source_start, v_source_end
+  FROM public.financial_years WHERE id = p_source_year_id;
+  
+  SELECT start_date INTO v_target_start
+  FROM public.financial_years WHERE id = p_target_year_id;
+  
+  IF v_source_start IS NULL OR v_target_start IS NULL THEN
+    RAISE EXCEPTION 'Financial year not found';
+  END IF;
+  
+  SELECT jsonb_build_object(
+    'source_year', (SELECT year_name FROM public.financial_years WHERE id = p_source_year_id),
+    'target_year', (SELECT year_name FROM public.financial_years WHERE id = p_target_year_id),
+    'source_start', v_source_start,
+    'source_end', v_source_end,
+    'target_start', v_target_start,
+    'total_accounts', (SELECT COUNT(*) FROM public.financial_accounts WHERE is_active = true),
+    'total_balance', (
+      SELECT COALESCE(SUM(current_balance), 0)
+      FROM public.financial_accounts
+      WHERE is_active = true
+    ),
+    'accounts', (
+      SELECT jsonb_agg(jsonb_build_object(
+        'account_id', fa.id,
+        'account_name', fa.account_name,
+        'account_type', fa.account_type,
+        'account_category', fa.account_category,
+        'current_balance', fa.current_balance,
+        'is_balance_sheet', fa.is_balance_sheet,
+        'has_opening_voucher', EXISTS (
+          SELECT 1 FROM public.vouchers v
+          WHERE v.financial_account_id = fa.id
+            AND v.voucher_date = v_target_start
+            AND v.narration LIKE 'Opening Balance%'
+        )
+      ) ORDER BY fa.account_category, fa.account_name)
+      FROM public.financial_accounts fa
+      WHERE fa.is_active = true
+    )
+  ) INTO v_result;
+  
+  RETURN v_result;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."preview_finance_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."preview_inventory_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid") RETURNS "jsonb"
+    LANGUAGE "plpgsql" STABLE
+    AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  SELECT jsonb_build_object(
+    'source_year', (SELECT year_name FROM public.academic_years WHERE id = p_source_year_id),
+    'target_year', (SELECT year_name FROM public.academic_years WHERE id = p_target_year_id),
+    'total_items', (SELECT COUNT(*) FROM public.inventory_items WHERE is_active = true),
+    'total_stock_value', (
+      SELECT COALESCE(SUM(current_stock * purchase_price), 0)
+      FROM public.inventory_items
+      WHERE is_active = true
+    ),
+    'items_with_stock', (
+      SELECT COUNT(*) FROM public.inventory_items
+      WHERE is_active = true AND current_stock > 0
+    ),
+    'items', (
+      SELECT jsonb_agg(jsonb_build_object(
+        'item_id', i.id,
+        'item_code', i.item_code,
+        'name', i.name,
+        'category_id', i.category_id,
+        'current_stock', i.current_stock,
+        'unit', i.unit,
+        'purchase_price', i.purchase_price,
+        'stock_value', (i.current_stock * i.purchase_price),
+        'has_opening_movement', EXISTS (
+          SELECT 1 FROM public.inventory_stock_movements m
+          WHERE m.item_id = i.id 
+            AND m.academic_year_id = p_target_year_id
+            AND m.movement_type = 'opening'
+        )
+      ) ORDER BY i.name)
+      FROM public.inventory_items i
+      WHERE i.is_active = true
+    )
+  ) INTO v_result;
+  
+  RETURN v_result;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."preview_inventory_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."preview_promotion_and_dues"("p_source_year_id" "uuid", "p_target_year_id" "uuid") RETURNS "jsonb"
+    LANGUAGE "plpgsql" STABLE
+    AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  SELECT jsonb_build_object(
+    'source_year', (SELECT year_name FROM public.academic_years WHERE id = p_source_year_id),
+    'target_year', (SELECT year_name FROM public.academic_years WHERE id = p_target_year_id),
+    'total_active_students', (
+      SELECT COUNT(*) FROM public.students 
+      WHERE academic_year_id = p_source_year_id AND status = 'active'
+    ),
+    'total_students_with_due', (
+      SELECT COUNT(DISTINCT sfd.student_id)
+      FROM public.student_fee_dues sfd
+      JOIN public.students s ON s.id = sfd.student_id
+      WHERE sfd.academic_year_id = p_source_year_id
+        AND sfd.due_amount > 0
+        AND s.status = 'active'
+    ),
+    'total_due_amount', (
+      SELECT COALESCE(SUM(sfd.due_amount), 0)
+      FROM public.student_fee_dues sfd
+      JOIN public.students s ON s.id = sfd.student_id
+      WHERE sfd.academic_year_id = p_source_year_id
+        AND sfd.due_amount > 0
+        AND s.status = 'active'
+    ),
+    'students', (
+      SELECT jsonb_agg(jsonb_build_object(
+        'student_id', s.id,
+        'student_name', s.name,
+        'admission_no', s.student_id,
+        'class_id', s.class_id,
+        'class_name', c.name,
+        'section_id', s.section_id,
+        'section_name', sec.name,
+        'class_roll', s.class_roll,
+        'status', s.status,
+        'total_due', COALESCE(
+          (SELECT SUM(sfd2.due_amount) 
+           FROM public.student_fee_dues sfd2 
+           WHERE sfd2.student_id = s.id 
+             AND sfd2.academic_year_id = p_source_year_id),
+          0
+        )
+      ) ORDER BY c.numeric_order, s.class_roll)
+      FROM public.students s
+      LEFT JOIN public.classes c ON c.id = s.class_id
+      LEFT JOIN public.sections sec ON sec.id = s.section_id
+      WHERE s.academic_year_id = p_source_year_id
+        AND s.status = 'active'
+    ),
+    'excluded_students', (
+      SELECT jsonb_agg(jsonb_build_object(
+        'student_id', s.id,
+        'student_name', s.name,
+        'status', s.status
+      ))
+      FROM public.students s
+      WHERE s.academic_year_id = p_source_year_id
+        AND s.status != 'active'
+    )
+  ) INTO v_result;
+  
+  RETURN v_result;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."preview_promotion_and_dues"("p_source_year_id" "uuid", "p_target_year_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."preview_staff_salary_rollover"() RETURNS "jsonb"
+    LANGUAGE "plpgsql" STABLE
+    AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  SELECT jsonb_build_object(
+    'total_active_staff', (
+      SELECT COUNT(*) FROM public.staff WHERE status = 'active'
+    ),
+    'staff_with_structure', (
+      SELECT COUNT(DISTINCT s.id)
+      FROM public.staff s
+      JOIN public.staff_salaries ss ON ss.staff_id = s.id AND ss.is_current = true
+      WHERE s.status = 'active'
+    ),
+    'staff_without_structure', (
+      SELECT COUNT(*) FROM public.staff s
+      WHERE s.status = 'active'
+        AND NOT EXISTS (
+          SELECT 1 FROM public.staff_salaries ss 
+          WHERE ss.staff_id = s.id AND ss.is_current = true
+        )
+    ),
+    'total_monthly_salary', (
+      SELECT COALESCE(SUM(ss.total_salary), 0)
+      FROM public.staff_salaries ss
+      JOIN public.staff s ON s.id = ss.staff_id
+      WHERE ss.is_current = true AND s.status = 'active'
+    ),
+    'staff_list', (
+      SELECT jsonb_agg(jsonb_build_object(
+        'staff_id', s.id,
+        'name', s.name,
+        'designation', s.designation,
+        'structure_id', ss.id,
+        'basic', ss.basic,
+        'total_salary', ss.total_salary,
+        'effective_from', ss.effective_from,
+        'has_structure', ss.id IS NOT NULL
+      ) ORDER BY s.name)
+      FROM public.staff s
+      LEFT JOIN public.staff_salaries ss 
+        ON ss.staff_id = s.id AND ss.is_current = true
+      WHERE s.status = 'active'
+    )
+  ) INTO v_result;
+  
+  RETURN v_result;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."preview_staff_salary_rollover"() OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."process_advance_payment_manual"("p_student_id" "uuid", "p_amount" numeric, "p_payment_method" character varying, "p_receipt_no" character varying) RETURNS "jsonb"
     LANGUAGE "plpgsql" SECURITY DEFINER
     AS $$
@@ -5541,6 +6426,7 @@ DECLARE
     v_category_frequency TEXT;
     v_category_custom_schedule JSONB;
     v_category_due_day INT;
+    v_has_one_time BOOLEAN := FALSE;
 BEGIN
     -- ══════════════════════════════════════════════════════════════
     -- STEP 0: Load payment + allocations
@@ -5570,18 +6456,44 @@ BEGIN
     v_allocations := v_payment.allocations;
     
     -- ══════════════════════════════════════════════════════════════
-    -- STEP 1: Get academic year
+    -- STEP 1: Get academic year (with one_time fee exemption)
     -- ══════════════════════════════════════════════════════════════
+    -- প্রথমে ছাত্রের শিক্ষাবর্ষ নিন
     SELECT academic_year_id INTO v_academic_year_id
-    FROM public.fee_student_assignments
-    WHERE student_id = v_student_id
-        AND is_active = TRUE
-        AND effective_from <= v_payment_date
-        AND (effective_to IS NULL OR effective_to >= v_payment_date)
-    LIMIT 1;
+    FROM public.students
+    WHERE id = v_student_id;
     
     IF v_academic_year_id IS NULL THEN
-        RAISE EXCEPTION 'No active fee assignment found for student %', v_student_id;
+        RAISE EXCEPTION 'Student % has no academic year assigned', v_student_id;
+    END IF;
+    
+    -- চেক করুন পেমেন্টে one_time ফি আছে কি না
+    IF v_allocations IS NOT NULL 
+       AND jsonb_typeof(v_allocations) = 'array' 
+       AND jsonb_array_length(v_allocations) > 0 THEN
+        SELECT EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(v_allocations) AS a
+            JOIN public.fee_categories fc ON fc.id = (a->>'category_id')::uuid
+            WHERE fc.frequency = 'one_time'
+        ) INTO v_has_one_time;
+    END IF;
+    
+    -- যদি one_time না থাকে, তাহলে effective_from চেক করুন
+    IF NOT v_has_one_time THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM public.fee_student_assignments
+            WHERE student_id = v_student_id
+              AND academic_year_id = v_academic_year_id
+              AND is_active = TRUE
+              AND effective_from <= v_payment_date
+              AND (effective_to IS NULL OR effective_to >= v_payment_date)
+        ) THEN
+            RAISE EXCEPTION 'Student fees for year % not yet applicable. Effective from: %', 
+                v_academic_year_id,
+                (SELECT effective_from FROM public.fee_student_assignments 
+                 WHERE student_id = v_student_id AND academic_year_id = v_academic_year_id LIMIT 1);
+        END IF;
     END IF;
     
     SELECT * INTO v_academic_year 
@@ -5622,7 +6534,6 @@ BEGIN
             
             -- ─────────────────────────────────────────────────────────
             -- PHASE 1: Clear existing dues (month ASC)
-            -- student_fee_dues update হবে
             -- ─────────────────────────────────────────────────────────
             FOR v_due_record IN
                 SELECT *
@@ -5671,11 +6582,8 @@ BEGIN
             
             -- ─────────────────────────────────────────────────────────
             -- PHASE 2: Advance (same category, same academic year)
-            -- ✅ FIX: NO student_fee_dues modification
-            -- শুধু payment_allocations-এ entry থাকবে
             -- ─────────────────────────────────────────────────────────
             IF v_requested_amount > 0.01 THEN
-                -- Get category details
                 SELECT 
                     fc.frequency, 
                     fc.custom_schedule, 
@@ -5684,7 +6592,6 @@ BEGIN
                 FROM public.fee_categories fc
                 WHERE fc.id = v_category_id;
                 
-                -- Get category's structure amount
                 SELECT fsi.amount INTO v_category_monthly_amount
                 FROM public.fee_student_assignments fsa
                 JOIN public.fee_structure_items fsi ON fsi.fee_structure_id = fsa.fee_structure_id
@@ -5698,7 +6605,6 @@ BEGIN
                     v_category_monthly_amount := 0;
                 END IF;
                 
-                -- Iterate months from next month to academic year end
                 v_advance_month := (v_payment_month || '-01')::DATE + INTERVAL '1 month';
                 v_advance_month_end := v_academic_year.end_date;
                 
@@ -5711,7 +6617,6 @@ BEGIN
                         v_expected NUMERIC := 0;
                         v_alloc NUMERIC := 0;
                     BEGIN
-                        -- Determine expected amount for this month based on frequency
                         IF v_category_frequency = 'monthly' THEN
                             v_expected := v_category_monthly_amount;
                         ELSIF v_category_frequency = 'custom' THEN
@@ -5738,8 +6643,6 @@ BEGIN
                             END IF;
                         END IF;
                         
-                        -- ✅ FIX: Only INSERT into payment_allocations
-                        -- DO NOT touch student_fee_dues
                         IF v_expected > 0 THEN
                             v_alloc := LEAST(v_requested_amount, v_expected);
                             
@@ -5834,6 +6737,7 @@ BEGIN
         'total_allocated', v_total_allocated,
         'remaining', v_remaining_amount,
         'has_allocations', v_has_allocations,
+        'has_one_time', v_has_one_time,
         'details', v_result
     );
 END;
@@ -6486,6 +7390,30 @@ $$;
 ALTER FUNCTION "public"."sync_salary_payment_to_finance"() OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."sync_students_on_fee_structure_change"() RETURNS "trigger"
+    LANGUAGE "plpgsql"
+    AS $$
+DECLARE
+    v_student RECORD;
+BEGIN
+    IF NEW.is_active = true THEN
+        FOR v_student IN 
+            SELECT id FROM public.students 
+            WHERE academic_year_id = NEW.academic_year_id 
+              AND class_id = NEW.class_id 
+              AND status = 'active'
+        LOOP
+            PERFORM public.fn_auto_assign_fee_structure(v_student.id, NEW.academic_year_id);
+        END LOOP;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."sync_students_on_fee_structure_change"() OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."sync_voucher_to_finance"("p_voucher_id" "uuid") RETURNS "jsonb"
     LANGUAGE "plpgsql" SECURITY DEFINER
     SET "search_path" TO 'public'
@@ -6679,6 +7607,19 @@ ALTER FUNCTION "public"."sync_voucher_to_finance"("p_voucher_id" "uuid") OWNER T
 
 COMMENT ON FUNCTION "public"."sync_voucher_to_finance"("p_voucher_id" "uuid") IS 'Sync a voucher''s journal entries to finance_transactions for Balance Sheet integration';
 
+
+
+CREATE OR REPLACE FUNCTION "public"."tg_landing_settings_updated_at"() RETURNS "trigger"
+    LANGUAGE "plpgsql"
+    AS $$
+BEGIN
+  NEW.updated_at := NOW();
+  RETURN NEW;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."tg_landing_settings_updated_at"() OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."trg_auto_assign_on_new_student"() RETURNS "trigger"
@@ -6888,6 +7829,69 @@ $$;
 
 
 ALTER FUNCTION "public"."trg_recalc_from_journal"() OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."trg_sync_enrollment_on_admission"() RETURNS "trigger"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    AS $$
+BEGIN
+    IF NEW.academic_year_id IS NOT NULL AND NEW.class_id IS NOT NULL THEN
+        INSERT INTO public.student_enrollments (
+            student_id, academic_year_id, class_id, section_id, 
+            roll_no, enrollment_status, enrolled_on
+        )
+        VALUES (
+            NEW.id, NEW.academic_year_id, NEW.class_id, NEW.section_id,
+            NEW.class_roll, 'active', COALESCE(NEW.admission_date, CURRENT_DATE)
+        )
+        ON CONFLICT (student_id, academic_year_id) DO NOTHING;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."trg_sync_enrollment_on_admission"() OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."trg_sync_enrollment_on_class_change"() RETURNS "trigger"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    AS $$
+BEGIN
+    IF (OLD.class_id IS DISTINCT FROM NEW.class_id)
+       OR (OLD.section_id IS DISTINCT FROM NEW.section_id)
+       OR (OLD.academic_year_id IS DISTINCT FROM NEW.academic_year_id) THEN
+        IF NEW.academic_year_id IS NOT NULL AND NEW.class_id IS NOT NULL THEN
+            UPDATE public.student_enrollments
+            SET class_id = NEW.class_id, 
+                section_id = NEW.section_id,
+                roll_no = NEW.class_roll, 
+                updated_at = NOW()
+            WHERE student_id = NEW.id 
+              AND academic_year_id = NEW.academic_year_id;
+            
+            IF NOT FOUND THEN
+                INSERT INTO public.student_enrollments (
+                    student_id, academic_year_id, class_id, section_id,
+                    roll_no, enrollment_status, enrolled_on
+                )
+                VALUES (
+                    NEW.id, NEW.academic_year_id, NEW.class_id, NEW.section_id,
+                    NEW.class_roll, 'active', COALESCE(NEW.admission_date, CURRENT_DATE)
+                )
+                ON CONFLICT (student_id, academic_year_id) DO NOTHING;
+            END IF;
+        END IF;
+    END IF;
+    RETURN NEW;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'Enrollment sync failed for student %: %', NEW.id, SQLERRM;
+    RETURN NEW;
+END;
+$$;
+
+
+ALTER FUNCTION "public"."trg_sync_enrollment_on_class_change"() OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."trigger_process_fee_payment"() RETURNS "trigger"
@@ -7669,6 +8673,7 @@ CREATE TABLE IF NOT EXISTS "public"."fee_categories" (
     "due_day" integer DEFAULT 15,
     "grace_days" integer DEFAULT 0,
     "fine_rule_id" "uuid",
+    "academic_year_id" "uuid" NOT NULL,
     CONSTRAINT "fee_categories_frequency_check" CHECK ((("frequency")::"text" = ANY ((ARRAY['monthly'::character varying, 'quarterly'::character varying, 'yearly'::character varying, 'one_time'::character varying, 'custom'::character varying])::"text"[])))
 );
 
@@ -7911,6 +8916,26 @@ CREATE OR REPLACE VIEW "public"."current_staff_salaries" AS
 ALTER VIEW "public"."current_staff_salaries" OWNER TO "postgres";
 
 
+CREATE TABLE IF NOT EXISTS "public"."download_items" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "title" "text" NOT NULL,
+    "subtitle" "text",
+    "icon_name" "text" DEFAULT 'FileText'::"text",
+    "icon_color" "text" DEFAULT 'text-rose-500'::"text",
+    "card_bg" "text" DEFAULT 'bg-rose-50 dark:bg-rose-950/30'::"text",
+    "card_border" "text" DEFAULT 'border-rose-200'::"text",
+    "button_bg" "text" DEFAULT 'bg-rose-500'::"text",
+    "file_url" "text",
+    "display_order" integer DEFAULT 0,
+    "is_active" boolean DEFAULT true,
+    "created_at" timestamp with time zone DEFAULT "now"(),
+    "updated_at" timestamp with time zone DEFAULT "now"()
+);
+
+
+ALTER TABLE "public"."download_items" OWNER TO "postgres";
+
+
 CREATE TABLE IF NOT EXISTS "public"."exam_settings_new" (
     "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
     "academic_year_id" "uuid",
@@ -8082,6 +9107,8 @@ CREATE TABLE IF NOT EXISTS "public"."fee_invoices" (
     "version" integer DEFAULT 1,
     "is_advance_invoice" boolean DEFAULT false,
     "advance_source_payment_id" "uuid",
+    "is_carry_forward" boolean DEFAULT false,
+    "source_invoice_id" "uuid",
     CONSTRAINT "fee_invoices_status_check" CHECK ((("status")::"text" = ANY ((ARRAY['pending'::character varying, 'partial'::character varying, 'paid'::character varying])::"text"[])))
 );
 
@@ -8244,6 +9271,20 @@ COMMENT ON COLUMN "public"."financial_accounts"."is_balance_sheet" IS 'If true, 
 
 
 
+CREATE TABLE IF NOT EXISTS "public"."financial_years" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "year_name" character varying(20) NOT NULL,
+    "start_date" "date" NOT NULL,
+    "end_date" "date" NOT NULL,
+    "is_closed" boolean DEFAULT false,
+    "closed_at" timestamp with time zone,
+    "created_at" timestamp with time zone DEFAULT "now"()
+);
+
+
+ALTER TABLE "public"."financial_years" OWNER TO "postgres";
+
+
 CREATE TABLE IF NOT EXISTS "public"."fine_rules" (
     "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
     "name" character varying(100) NOT NULL,
@@ -8258,6 +9299,20 @@ CREATE TABLE IF NOT EXISTS "public"."fine_rules" (
 
 
 ALTER TABLE "public"."fine_rules" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."gallery_images" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "image_url" "text" NOT NULL,
+    "caption" "text",
+    "alt_text" "text" DEFAULT 'School gallery image'::"text",
+    "display_order" integer DEFAULT 0,
+    "is_active" boolean DEFAULT true,
+    "created_at" timestamp with time zone DEFAULT "now"()
+);
+
+
+ALTER TABLE "public"."gallery_images" OWNER TO "postgres";
 
 
 CREATE TABLE IF NOT EXISTS "public"."grading_rules" (
@@ -8452,6 +9507,26 @@ CREATE TABLE IF NOT EXISTS "public"."inventory_sales" (
 ALTER TABLE "public"."inventory_sales" OWNER TO "postgres";
 
 
+CREATE TABLE IF NOT EXISTS "public"."inventory_stock_movements" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "item_id" "uuid" NOT NULL,
+    "academic_year_id" "uuid",
+    "movement_type" character varying(20) NOT NULL,
+    "quantity" numeric NOT NULL,
+    "unit_cost" numeric,
+    "reference_type" character varying(50),
+    "reference_id" "uuid",
+    "movement_date" "date" DEFAULT CURRENT_DATE,
+    "notes" "text",
+    "created_at" timestamp with time zone DEFAULT "now"(),
+    "created_by" "uuid",
+    CONSTRAINT "inventory_stock_movements_movement_type_check" CHECK ((("movement_type")::"text" = ANY ((ARRAY['opening'::character varying, 'purchase'::character varying, 'sale'::character varying, 'issue'::character varying, 'return'::character varying, 'adjustment'::character varying, 'damage'::character varying])::"text"[])))
+);
+
+
+ALTER TABLE "public"."inventory_stock_movements" OWNER TO "postgres";
+
+
 CREATE TABLE IF NOT EXISTS "public"."inventory_suppliers" (
     "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
     "company_name" character varying(255) NOT NULL,
@@ -8495,6 +9570,57 @@ CREATE TABLE IF NOT EXISTS "public"."journal_entries" (
 
 
 ALTER TABLE "public"."journal_entries" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."landing_committee" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "name" "text" NOT NULL,
+    "role" "text" NOT NULL,
+    "phone" "text",
+    "photo_url" "text",
+    "display_order" integer DEFAULT 0,
+    "is_active" boolean DEFAULT true,
+    "created_at" timestamp with time zone DEFAULT "now"()
+);
+
+
+ALTER TABLE "public"."landing_committee" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."landing_settings" (
+    "id" integer DEFAULT 1 NOT NULL,
+    "hero_image_url" "text",
+    "hero_caption" "text",
+    "hero_badge_text" "text",
+    "tagline" "text",
+    "director_name" "text",
+    "director_title" "text" DEFAULT 'Director'::"text",
+    "director_quote" "text",
+    "director_photo_url" "text",
+    "head_teacher_name" "text",
+    "head_teacher_title" "text" DEFAULT 'Head Teacher'::"text",
+    "head_teacher_quote" "text",
+    "head_teacher_photo_url" "text",
+    "goals" "jsonb" DEFAULT '[]'::"jsonb" NOT NULL,
+    "targets" "jsonb" DEFAULT '[]'::"jsonb" NOT NULL,
+    "meta_title" "text",
+    "meta_description" "text",
+    "meta_keywords" "text",
+    "favicon_url" "text",
+    "footer_text" "text",
+    "google_map_embed_url" "text",
+    "facebook_url" "text",
+    "youtube_url" "text",
+    "created_at" timestamp with time zone DEFAULT "now"(),
+    "updated_at" timestamp with time zone DEFAULT "now"(),
+    "medium_title" "text" DEFAULT 'বাংলা ও ইংরেজি'::"text",
+    "medium_subtitle" "text" DEFAULT '(প্রাথমিক মাধ্যম)'::"text",
+    "medium_quote" "text" DEFAULT 'মাতৃভাষার ভিত্তিতে ইংরেজিতে দক্ষতা, এটাই আমাদের লক্ষ্য।'::"text",
+    CONSTRAINT "landing_settings_singleton" CHECK (("id" = 1))
+);
+
+
+ALTER TABLE "public"."landing_settings" OWNER TO "postgres";
 
 
 CREATE TABLE IF NOT EXISTS "public"."leave_balances" (
@@ -8988,6 +10114,22 @@ CREATE TABLE IF NOT EXISTS "public"."scholarship_applications" (
 ALTER TABLE "public"."scholarship_applications" OWNER TO "postgres";
 
 
+CREATE TABLE IF NOT EXISTS "public"."school_features" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "title" "text" NOT NULL,
+    "description" "text",
+    "icon_name" "text" DEFAULT 'Sparkles'::"text" NOT NULL,
+    "color_class" "text" DEFAULT 'bg-[#0a4d8c]'::"text",
+    "display_order" integer DEFAULT 0,
+    "is_active" boolean DEFAULT true,
+    "created_at" timestamp with time zone DEFAULT "now"(),
+    "updated_at" timestamp with time zone DEFAULT "now"()
+);
+
+
+ALTER TABLE "public"."school_features" OWNER TO "postgres";
+
+
 CREATE TABLE IF NOT EXISTS "public"."school_settings" (
     "id" integer NOT NULL,
     "school_name" character varying(255) DEFAULT 'Shapla Kindergarten & Pre-cadet'::character varying,
@@ -9046,6 +10188,7 @@ CREATE TABLE IF NOT EXISTS "public"."staff_attendance" (
     "created_at" timestamp with time zone DEFAULT "now"(),
     "check_in" time without time zone,
     "check_out" time without time zone,
+    "academic_year_id" "uuid",
     CONSTRAINT "staff_attendance_status_check" CHECK ((("status")::"text" = ANY ((ARRAY['present'::character varying, 'absent'::character varying, 'late'::character varying, 'leave'::character varying, 'holiday'::character varying, 'active'::character varying, 'inactive'::character varying])::"text"[])))
 );
 
@@ -9064,11 +10207,31 @@ CREATE TABLE IF NOT EXISTS "public"."student_attendance" (
     "marked_via" "text" DEFAULT 'manual'::"text",
     "check_in" time without time zone,
     "check_out" time without time zone,
+    "academic_year_id" "uuid",
     CONSTRAINT "student_attendance_status_check" CHECK ((("status")::"text" = ANY ((ARRAY['present'::character varying, 'absent'::character varying, 'late'::character varying, 'leave'::character varying, 'holiday'::character varying, 'Present'::character varying, 'Absent'::character varying])::"text"[])))
 );
 
 
 ALTER TABLE "public"."student_attendance" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."student_enrollments" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "student_id" "uuid" NOT NULL,
+    "academic_year_id" "uuid" NOT NULL,
+    "class_id" "uuid" NOT NULL,
+    "section_id" "uuid",
+    "roll_no" character varying(20),
+    "enrollment_status" character varying(20) DEFAULT 'active'::character varying,
+    "enrolled_on" "date" DEFAULT CURRENT_DATE,
+    "promoted_from_enrollment_id" "uuid",
+    "created_at" timestamp with time zone DEFAULT "now"(),
+    "updated_at" timestamp with time zone DEFAULT "now"(),
+    CONSTRAINT "student_enrollments_enrollment_status_check" CHECK ((("enrollment_status")::"text" = ANY ((ARRAY['active'::character varying, 'promoted'::character varying, 'retained'::character varying, 'transferred'::character varying, 'withdrawn'::character varying, 'graduated'::character varying])::"text"[])))
+);
+
+
+ALTER TABLE "public"."student_enrollments" OWNER TO "postgres";
 
 
 CREATE TABLE IF NOT EXISTS "public"."student_fee_advance" (
@@ -9726,6 +10889,22 @@ CREATE TABLE IF NOT EXISTS "public"."vouchers" (
 ALTER TABLE "public"."vouchers" OWNER TO "postgres";
 
 
+CREATE TABLE IF NOT EXISTS "public"."year_rollover_log" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "source_year_id" "uuid",
+    "target_year_id" "uuid",
+    "step" character varying(50) NOT NULL,
+    "status" character varying(20) DEFAULT 'pending'::character varying,
+    "detail" "jsonb",
+    "executed_at" timestamp with time zone DEFAULT "now"(),
+    "executed_by" "uuid",
+    CONSTRAINT "year_rollover_log_status_check" CHECK ((("status")::"text" = ANY ((ARRAY['pending'::character varying, 'running'::character varying, 'completed'::character varying, 'failed'::character varying])::"text"[])))
+);
+
+
+ALTER TABLE "public"."year_rollover_log" OWNER TO "postgres";
+
+
 ALTER TABLE ONLY "public"."school_settings" ALTER COLUMN "id" SET DEFAULT "nextval"('"public"."school_settings_id_seq"'::"regclass");
 
 
@@ -9844,6 +11023,11 @@ ALTER TABLE ONLY "public"."compiled_results"
 
 
 
+ALTER TABLE ONLY "public"."download_items"
+    ADD CONSTRAINT "download_items_pkey" PRIMARY KEY ("id");
+
+
+
 ALTER TABLE ONLY "public"."exam_settings_new"
     ADD CONSTRAINT "exam_settings_new_academic_year_id_setting_key_key" UNIQUE ("academic_year_id", "setting_key");
 
@@ -9959,8 +11143,23 @@ ALTER TABLE ONLY "public"."financial_accounts"
 
 
 
+ALTER TABLE ONLY "public"."financial_years"
+    ADD CONSTRAINT "financial_years_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."financial_years"
+    ADD CONSTRAINT "financial_years_year_name_key" UNIQUE ("year_name");
+
+
+
 ALTER TABLE ONLY "public"."fine_rules"
     ADD CONSTRAINT "fine_rules_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."gallery_images"
+    ADD CONSTRAINT "gallery_images_pkey" PRIMARY KEY ("id");
 
 
 
@@ -10044,6 +11243,11 @@ ALTER TABLE ONLY "public"."inventory_sales"
 
 
 
+ALTER TABLE ONLY "public"."inventory_stock_movements"
+    ADD CONSTRAINT "inventory_stock_movements_pkey" PRIMARY KEY ("id");
+
+
+
 ALTER TABLE ONLY "public"."inventory_suppliers"
     ADD CONSTRAINT "inventory_suppliers_pkey" PRIMARY KEY ("id");
 
@@ -10056,6 +11260,16 @@ ALTER TABLE ONLY "public"."inventory_transactions"
 
 ALTER TABLE ONLY "public"."journal_entries"
     ADD CONSTRAINT "journal_entries_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."landing_committee"
+    ADD CONSTRAINT "landing_committee_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."landing_settings"
+    ADD CONSTRAINT "landing_settings_pkey" PRIMARY KEY ("id");
 
 
 
@@ -10234,6 +11448,11 @@ ALTER TABLE ONLY "public"."scholarship_applications"
 
 
 
+ALTER TABLE ONLY "public"."school_features"
+    ADD CONSTRAINT "school_features_pkey" PRIMARY KEY ("id");
+
+
+
 ALTER TABLE ONLY "public"."school_settings"
     ADD CONSTRAINT "school_settings_pkey" PRIMARY KEY ("id");
 
@@ -10281,6 +11500,16 @@ ALTER TABLE ONLY "public"."student_attendance"
 
 ALTER TABLE ONLY "public"."student_attendance"
     ADD CONSTRAINT "student_attendance_student_id_date_key" UNIQUE ("student_id", "date");
+
+
+
+ALTER TABLE ONLY "public"."student_enrollments"
+    ADD CONSTRAINT "student_enrollments_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."student_enrollments"
+    ADD CONSTRAINT "student_enrollments_student_id_academic_year_id_key" UNIQUE ("student_id", "academic_year_id");
 
 
 
@@ -10379,6 +11608,11 @@ ALTER TABLE ONLY "public"."fee_transactions"
 
 
 
+ALTER TABLE ONLY "public"."student_fee_dues"
+    ADD CONSTRAINT "unique_student_category_month_year" UNIQUE ("student_id", "category_id", "month", "academic_year_id");
+
+
+
 ALTER TABLE ONLY "public"."students"
     ADD CONSTRAINT "unique_student_identity" UNIQUE ("name", "father_name", "mother_name");
 
@@ -10396,6 +11630,11 @@ ALTER TABLE ONLY "public"."vouchers"
 
 ALTER TABLE ONLY "public"."vouchers"
     ADD CONSTRAINT "vouchers_voucher_no_key" UNIQUE ("voucher_no");
+
+
+
+ALTER TABLE ONLY "public"."year_rollover_log"
+    ADD CONSTRAINT "year_rollover_log_pkey" PRIMARY KEY ("id");
 
 
 
@@ -10451,6 +11690,18 @@ CREATE INDEX "idx_compiled_results_term" ON "public"."compiled_results" USING "b
 
 
 
+CREATE INDEX "idx_enrollments_class" ON "public"."student_enrollments" USING "btree" ("class_id", "academic_year_id");
+
+
+
+CREATE INDEX "idx_enrollments_student" ON "public"."student_enrollments" USING "btree" ("student_id");
+
+
+
+CREATE INDEX "idx_enrollments_year" ON "public"."student_enrollments" USING "btree" ("academic_year_id");
+
+
+
 CREATE INDEX "idx_exam_subjects_class" ON "public"."exam_subjects" USING "btree" ("class_id");
 
 
@@ -10487,6 +11738,10 @@ CREATE INDEX "idx_fee_assignment_history_student" ON "public"."fee_assignment_hi
 
 
 
+CREATE INDEX "idx_fee_categories_academic_year" ON "public"."fee_categories" USING "btree" ("academic_year_id");
+
+
+
 CREATE INDEX "idx_fee_categories_custom" ON "public"."fee_categories" USING "gin" ("custom_schedule");
 
 
@@ -10496,6 +11751,10 @@ CREATE INDEX "idx_fee_categories_frequency" ON "public"."fee_categories" USING "
 
 
 CREATE INDEX "idx_fee_invoices_academic_year" ON "public"."fee_invoices" USING "btree" ("academic_year_id");
+
+
+
+CREATE UNIQUE INDEX "idx_fee_invoices_carry_unique" ON "public"."fee_invoices" USING "btree" ("source_invoice_id") WHERE (("is_carry_forward" = true) AND ("source_invoice_id" IS NOT NULL));
 
 
 
@@ -10715,6 +11974,14 @@ CREATE INDEX "idx_pending_auth_status" ON "public"."pending_auth_creation" USING
 
 
 
+CREATE INDEX "idx_rollover_source" ON "public"."year_rollover_log" USING "btree" ("source_year_id");
+
+
+
+CREATE INDEX "idx_rollover_target" ON "public"."year_rollover_log" USING "btree" ("target_year_id");
+
+
+
 CREATE INDEX "idx_salary_advances_staff_id" ON "public"."salary_advances" USING "btree" ("staff_id");
 
 
@@ -10755,6 +12022,10 @@ CREATE INDEX "idx_sections_class_id" ON "public"."sections" USING "btree" ("clas
 
 
 
+CREATE INDEX "idx_staff_attendance_year" ON "public"."staff_attendance" USING "btree" ("academic_year_id");
+
+
+
 CREATE INDEX "idx_staff_organization" ON "public"."staff" USING "btree" ("organization_id");
 
 
@@ -10779,11 +12050,27 @@ CREATE INDEX "idx_staff_salaries_staff_id" ON "public"."staff_salaries" USING "b
 
 
 
+CREATE INDEX "idx_stock_movements_date" ON "public"."inventory_stock_movements" USING "btree" ("movement_date");
+
+
+
+CREATE INDEX "idx_stock_movements_item" ON "public"."inventory_stock_movements" USING "btree" ("item_id");
+
+
+
+CREATE INDEX "idx_stock_movements_year" ON "public"."inventory_stock_movements" USING "btree" ("academic_year_id");
+
+
+
 CREATE INDEX "idx_student_attendance_date" ON "public"."student_attendance" USING "btree" ("date");
 
 
 
 CREATE INDEX "idx_student_attendance_student_date" ON "public"."student_attendance" USING "btree" ("student_id", "date");
+
+
+
+CREATE INDEX "idx_student_attendance_year" ON "public"."student_attendance" USING "btree" ("academic_year_id");
 
 
 
@@ -10935,11 +12222,27 @@ CREATE OR REPLACE TRIGGER "trg_auto_reassign_on_class_change" AFTER UPDATE OF "c
 
 
 
+CREATE OR REPLACE TRIGGER "trg_cleanup_on_structure_delete" BEFORE DELETE ON "public"."fee_structures" FOR EACH ROW EXECUTE FUNCTION "public"."cleanup_dues_on_structure_delete"();
+
+
+
+CREATE OR REPLACE TRIGGER "trg_cleanup_on_structure_update" BEFORE UPDATE ON "public"."fee_structures" FOR EACH ROW EXECUTE FUNCTION "public"."cleanup_dues_on_structure_update"();
+
+
+
 CREATE OR REPLACE TRIGGER "trg_generate_dues_on_assignment" AFTER INSERT ON "public"."fee_student_assignments" FOR EACH ROW WHEN (("new"."is_active" = true)) EXECUTE FUNCTION "public"."auto_generate_dues_on_assignment"();
 
 
 
+CREATE OR REPLACE TRIGGER "trg_generate_one_time_fees" AFTER INSERT ON "public"."students" FOR EACH ROW EXECUTE FUNCTION "public"."generate_one_time_fees_on_admission"();
+
+
+
 CREATE OR REPLACE TRIGGER "trg_handle_current_staff_salary" BEFORE INSERT OR UPDATE ON "public"."staff_salaries" FOR EACH ROW EXECUTE FUNCTION "public"."handle_current_staff_salary"();
+
+
+
+CREATE OR REPLACE TRIGGER "trg_landing_settings_updated_at" BEFORE UPDATE ON "public"."landing_settings" FOR EACH ROW EXECUTE FUNCTION "public"."tg_landing_settings_updated_at"();
 
 
 
@@ -10967,6 +12270,14 @@ CREATE OR REPLACE TRIGGER "trg_set_academic_year_dates" BEFORE INSERT OR UPDATE 
 
 
 
+CREATE OR REPLACE TRIGGER "trg_sync_enrollment_on_admission" AFTER INSERT ON "public"."students" FOR EACH ROW EXECUTE FUNCTION "public"."trg_sync_enrollment_on_admission"();
+
+
+
+CREATE OR REPLACE TRIGGER "trg_sync_enrollment_on_class_change" AFTER UPDATE OF "class_id", "section_id", "academic_year_id" ON "public"."students" FOR EACH ROW EXECUTE FUNCTION "public"."trg_sync_enrollment_on_class_change"();
+
+
+
 CREATE OR REPLACE TRIGGER "trg_sync_fee_payment_to_finance" AFTER INSERT OR DELETE OR UPDATE ON "public"."fee_payments" FOR EACH ROW EXECUTE FUNCTION "public"."sync_fee_payment_to_finance"();
 
 
@@ -10980,6 +12291,10 @@ CREATE OR REPLACE TRIGGER "trg_sync_inventory_sale_to_finance" AFTER INSERT OR D
 
 
 CREATE OR REPLACE TRIGGER "trg_sync_salary_payment" AFTER INSERT OR DELETE OR UPDATE ON "public"."salary_payments" FOR EACH ROW EXECUTE FUNCTION "public"."sync_salary_payment_to_finance"();
+
+
+
+CREATE OR REPLACE TRIGGER "trg_sync_students_on_fee_structure" AFTER INSERT OR UPDATE ON "public"."fee_structures" FOR EACH ROW EXECUTE FUNCTION "public"."sync_students_on_fee_structure_change"();
 
 
 
@@ -11152,6 +12467,11 @@ ALTER TABLE ONLY "public"."fee_assignment_history"
 
 
 ALTER TABLE ONLY "public"."fee_categories"
+    ADD CONSTRAINT "fee_categories_academic_year_id_fkey" FOREIGN KEY ("academic_year_id") REFERENCES "public"."academic_years"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."fee_categories"
     ADD CONSTRAINT "fee_categories_fine_rule_id_fkey" FOREIGN KEY ("fine_rule_id") REFERENCES "public"."fine_rules"("id");
 
 
@@ -11173,6 +12493,11 @@ ALTER TABLE ONLY "public"."fee_invoice_items"
 
 ALTER TABLE ONLY "public"."fee_invoice_items"
     ADD CONSTRAINT "fee_invoice_items_invoice_id_fkey" FOREIGN KEY ("invoice_id") REFERENCES "public"."fee_invoices"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."fee_invoices"
+    ADD CONSTRAINT "fee_invoices_source_invoice_id_fkey" FOREIGN KEY ("source_invoice_id") REFERENCES "public"."fee_invoices"("id");
 
 
 
@@ -11343,6 +12668,16 @@ ALTER TABLE ONLY "public"."inventory_sales"
 
 ALTER TABLE ONLY "public"."inventory_sales"
     ADD CONSTRAINT "inventory_sales_voucher_id_fkey" FOREIGN KEY ("voucher_id") REFERENCES "public"."vouchers"("id");
+
+
+
+ALTER TABLE ONLY "public"."inventory_stock_movements"
+    ADD CONSTRAINT "inventory_stock_movements_academic_year_id_fkey" FOREIGN KEY ("academic_year_id") REFERENCES "public"."academic_years"("id");
+
+
+
+ALTER TABLE ONLY "public"."inventory_stock_movements"
+    ADD CONSTRAINT "inventory_stock_movements_item_id_fkey" FOREIGN KEY ("item_id") REFERENCES "public"."inventory_items"("id") ON DELETE CASCADE;
 
 
 
@@ -11572,6 +12907,11 @@ ALTER TABLE ONLY "public"."sections"
 
 
 ALTER TABLE ONLY "public"."staff_attendance"
+    ADD CONSTRAINT "staff_attendance_academic_year_id_fkey" FOREIGN KEY ("academic_year_id") REFERENCES "public"."academic_years"("id");
+
+
+
+ALTER TABLE ONLY "public"."staff_attendance"
     ADD CONSTRAINT "staff_attendance_staff_id_fkey" FOREIGN KEY ("staff_id") REFERENCES "public"."staff"("id") ON DELETE CASCADE;
 
 
@@ -11602,7 +12942,37 @@ ALTER TABLE ONLY "public"."staff"
 
 
 ALTER TABLE ONLY "public"."student_attendance"
+    ADD CONSTRAINT "student_attendance_academic_year_id_fkey" FOREIGN KEY ("academic_year_id") REFERENCES "public"."academic_years"("id");
+
+
+
+ALTER TABLE ONLY "public"."student_attendance"
     ADD CONSTRAINT "student_attendance_student_id_fkey" FOREIGN KEY ("student_id") REFERENCES "public"."students"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."student_enrollments"
+    ADD CONSTRAINT "student_enrollments_academic_year_id_fkey" FOREIGN KEY ("academic_year_id") REFERENCES "public"."academic_years"("id");
+
+
+
+ALTER TABLE ONLY "public"."student_enrollments"
+    ADD CONSTRAINT "student_enrollments_class_id_fkey" FOREIGN KEY ("class_id") REFERENCES "public"."classes"("id");
+
+
+
+ALTER TABLE ONLY "public"."student_enrollments"
+    ADD CONSTRAINT "student_enrollments_promoted_from_enrollment_id_fkey" FOREIGN KEY ("promoted_from_enrollment_id") REFERENCES "public"."student_enrollments"("id");
+
+
+
+ALTER TABLE ONLY "public"."student_enrollments"
+    ADD CONSTRAINT "student_enrollments_section_id_fkey" FOREIGN KEY ("section_id") REFERENCES "public"."sections"("id");
+
+
+
+ALTER TABLE ONLY "public"."student_enrollments"
+    ADD CONSTRAINT "student_enrollments_student_id_fkey" FOREIGN KEY ("student_id") REFERENCES "public"."students"("id") ON DELETE CASCADE;
 
 
 
@@ -11728,6 +13098,16 @@ ALTER TABLE ONLY "public"."subjects"
 
 ALTER TABLE ONLY "public"."vouchers"
     ADD CONSTRAINT "vouchers_financial_account_id_fkey" FOREIGN KEY ("financial_account_id") REFERENCES "public"."financial_accounts"("id");
+
+
+
+ALTER TABLE ONLY "public"."year_rollover_log"
+    ADD CONSTRAINT "year_rollover_log_source_year_id_fkey" FOREIGN KEY ("source_year_id") REFERENCES "public"."academic_years"("id");
+
+
+
+ALTER TABLE ONLY "public"."year_rollover_log"
+    ADD CONSTRAINT "year_rollover_log_target_year_id_fkey" FOREIGN KEY ("target_year_id") REFERENCES "public"."academic_years"("id");
 
 
 
@@ -11878,6 +13258,21 @@ CREATE POLICY "compiled_results_student_own" ON "public"."compiled_results" FOR 
 
 
 
+ALTER TABLE "public"."download_items" ENABLE ROW LEVEL SECURITY;
+
+
+CREATE POLICY "download_items_auth_all" ON "public"."download_items" TO "authenticated" USING (true) WITH CHECK (true);
+
+
+
+CREATE POLICY "download_items_public_read" ON "public"."download_items" FOR SELECT TO "authenticated", "anon" USING (("is_active" = true));
+
+
+
+CREATE POLICY "downloads_public_read" ON "public"."download_items" FOR SELECT TO "authenticated", "anon" USING (("is_active" = true));
+
+
+
 ALTER TABLE "public"."exam_settings_new" ENABLE ROW LEVEL SECURITY;
 
 
@@ -11915,6 +13310,10 @@ ALTER TABLE "public"."expense_heads" ENABLE ROW LEVEL SECURITY;
 
 
 CREATE POLICY "expense_heads_admin_accountant_all" ON "public"."expense_heads" TO "authenticated" USING ("public"."has_role"(ARRAY['admin'::"text", 'accountant'::"text"])) WITH CHECK ("public"."has_role"(ARRAY['admin'::"text", 'accountant'::"text"]));
+
+
+
+CREATE POLICY "features_public_read" ON "public"."school_features" FOR SELECT TO "authenticated", "anon" USING (("is_active" = true));
 
 
 
@@ -12057,6 +13456,21 @@ CREATE POLICY "fine_rules_authenticated_read" ON "public"."fine_rules" FOR SELEC
 
 
 
+ALTER TABLE "public"."gallery_images" ENABLE ROW LEVEL SECURITY;
+
+
+CREATE POLICY "gallery_images_auth_all" ON "public"."gallery_images" TO "authenticated" USING (true) WITH CHECK (true);
+
+
+
+CREATE POLICY "gallery_images_public_read" ON "public"."gallery_images" FOR SELECT TO "authenticated", "anon" USING (("is_active" = true));
+
+
+
+CREATE POLICY "gallery_public_read" ON "public"."gallery_images" FOR SELECT TO "authenticated", "anon" USING (("is_active" = true));
+
+
+
 ALTER TABLE "public"."grading_rules" ENABLE ROW LEVEL SECURITY;
 
 
@@ -12142,6 +13556,9 @@ CREATE POLICY "inventory_sales_admin_store_all" ON "public"."inventory_sales" TO
 
 
 
+ALTER TABLE "public"."inventory_stock_movements" ENABLE ROW LEVEL SECURITY;
+
+
 ALTER TABLE "public"."inventory_suppliers" ENABLE ROW LEVEL SECURITY;
 
 
@@ -12160,6 +13577,28 @@ ALTER TABLE "public"."journal_entries" ENABLE ROW LEVEL SECURITY;
 
 
 CREATE POLICY "journal_entries_admin_accountant_all" ON "public"."journal_entries" TO "authenticated" USING ("public"."has_role"(ARRAY['admin'::"text", 'accountant'::"text"])) WITH CHECK ("public"."has_role"(ARRAY['admin'::"text", 'accountant'::"text"]));
+
+
+
+ALTER TABLE "public"."landing_committee" ENABLE ROW LEVEL SECURITY;
+
+
+CREATE POLICY "landing_committee_admin_write" ON "public"."landing_committee" TO "authenticated" USING ("public"."is_admin"()) WITH CHECK ("public"."is_admin"());
+
+
+
+CREATE POLICY "landing_committee_public_read" ON "public"."landing_committee" FOR SELECT TO "authenticated", "anon" USING (("is_active" = true));
+
+
+
+ALTER TABLE "public"."landing_settings" ENABLE ROW LEVEL SECURITY;
+
+
+CREATE POLICY "landing_settings_auth_all" ON "public"."landing_settings" TO "authenticated" USING (true) WITH CHECK (true);
+
+
+
+CREATE POLICY "landing_settings_public_read" ON "public"."landing_settings" FOR SELECT TO "authenticated", "anon" USING (true);
 
 
 
@@ -12213,6 +13652,10 @@ ALTER TABLE "public"."notices" ENABLE ROW LEVEL SECURITY;
 
 
 CREATE POLICY "notices_admin_write" ON "public"."notices" TO "authenticated" USING ("public"."is_admin"()) WITH CHECK ("public"."is_admin"());
+
+
+
+CREATE POLICY "notices_public_read" ON "public"."notices" FOR SELECT TO "authenticated", "anon" USING (true);
 
 
 
@@ -12439,6 +13882,17 @@ CREATE POLICY "scholarship_applications_admin_accountant_all" ON "public"."schol
 
 
 
+ALTER TABLE "public"."school_features" ENABLE ROW LEVEL SECURITY;
+
+
+CREATE POLICY "school_features_auth_all" ON "public"."school_features" TO "authenticated" USING (true) WITH CHECK (true);
+
+
+
+CREATE POLICY "school_features_public_read" ON "public"."school_features" FOR SELECT TO "authenticated", "anon" USING (("is_active" = true));
+
+
+
 ALTER TABLE "public"."school_settings" ENABLE ROW LEVEL SECURITY;
 
 
@@ -12500,6 +13954,10 @@ CREATE POLICY "staff_insert_admin" ON "public"."staff" FOR INSERT TO "authentica
 
 
 
+CREATE POLICY "staff_public_read" ON "public"."staff" FOR SELECT TO "authenticated", "anon" USING ((("status")::"text" <> 'resigned'::"text"));
+
+
+
 ALTER TABLE "public"."staff_salaries" ENABLE ROW LEVEL SECURITY;
 
 
@@ -12530,6 +13988,9 @@ CREATE POLICY "student_attendance_student_own" ON "public"."student_attendance" 
    FROM "public"."students"
   WHERE ("students"."user_id" = "auth"."uid"()))));
 
+
+
+ALTER TABLE "public"."student_enrollments" ENABLE ROW LEVEL SECURITY;
 
 
 ALTER TABLE "public"."student_fee_advance" ENABLE ROW LEVEL SECURITY;
@@ -12642,6 +14103,9 @@ CREATE POLICY "vouchers_admin_accountant_all" ON "public"."vouchers" TO "authent
 
 
 
+ALTER TABLE "public"."year_rollover_log" ENABLE ROW LEVEL SECURITY;
+
+
 
 
 ALTER PUBLICATION "supabase_realtime" OWNER TO "postgres";
@@ -12652,6 +14116,10 @@ ALTER PUBLICATION "supabase_realtime" OWNER TO "postgres";
 
 
 ALTER PUBLICATION "supabase_realtime" ADD TABLE ONLY "public"."fee_payments";
+
+
+
+ALTER PUBLICATION "supabase_realtime" ADD TABLE ONLY "public"."students";
 
 
 
@@ -12861,6 +14329,12 @@ GRANT ALL ON FUNCTION "public"."delete_sale_and_restore_stock"("p_sale_id" "uuid
 
 
 
+GRANT ALL ON FUNCTION "public"."execute_finance_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_account_ids" "uuid"[]) TO "service_role";
+GRANT ALL ON FUNCTION "public"."execute_finance_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_account_ids" "uuid"[]) TO "anon";
+GRANT ALL ON FUNCTION "public"."execute_finance_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid", "p_account_ids" "uuid"[]) TO "authenticated";
+
+
+
 GRANT ALL ON FUNCTION "public"."generate_dues_from_structure"("p_student_id" "uuid", "p_academic_year_id" "uuid", "p_up_to_month" "text") TO "anon";
 GRANT ALL ON FUNCTION "public"."generate_dues_from_structure"("p_student_id" "uuid", "p_academic_year_id" "uuid", "p_up_to_month" "text") TO "authenticated";
 GRANT ALL ON FUNCTION "public"."generate_dues_from_structure"("p_student_id" "uuid", "p_academic_year_id" "uuid", "p_up_to_month" "text") TO "service_role";
@@ -12917,6 +14391,12 @@ GRANT ALL ON FUNCTION "public"."has_role"("roles" "text"[]) TO "service_role";
 
 GRANT ALL ON FUNCTION "public"."is_admin"() TO "authenticated";
 GRANT ALL ON FUNCTION "public"."is_admin"() TO "anon";
+
+
+
+GRANT ALL ON FUNCTION "public"."preview_finance_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid") TO "service_role";
+GRANT ALL ON FUNCTION "public"."preview_finance_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid") TO "anon";
+GRANT ALL ON FUNCTION "public"."preview_finance_rollover"("p_source_year_id" "uuid", "p_target_year_id" "uuid") TO "authenticated";
 
 
 
@@ -13133,6 +14613,11 @@ GRANT ALL ON TABLE "public"."current_staff_salaries" TO "service_role";
 
 
 
+GRANT ALL ON TABLE "public"."download_items" TO "authenticated";
+GRANT SELECT ON TABLE "public"."download_items" TO "anon";
+
+
+
 GRANT ALL ON TABLE "public"."exam_settings_new" TO "anon";
 GRANT ALL ON TABLE "public"."exam_settings_new" TO "authenticated";
 GRANT ALL ON TABLE "public"."exam_settings_new" TO "service_role";
@@ -13227,10 +14712,21 @@ GRANT ALL ON TABLE "public"."financial_accounts" TO "service_role";
 
 
 
+GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."financial_years" TO "service_role";
+GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."financial_years" TO "anon";
+GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."financial_years" TO "authenticated";
+
+
+
 GRANT ALL ON TABLE "public"."fine_rules" TO "anon";
 GRANT ALL ON TABLE "public"."fine_rules" TO "authenticated";
 GRANT ALL ON TABLE "public"."fine_rules" TO "service_role";
 GRANT ALL ON TABLE "public"."fine_rules" TO PUBLIC;
+
+
+
+GRANT ALL ON TABLE "public"."gallery_images" TO "authenticated";
+GRANT SELECT ON TABLE "public"."gallery_images" TO "anon";
 
 
 
@@ -13301,6 +14797,12 @@ GRANT ALL ON TABLE "public"."inventory_sales" TO "service_role";
 
 
 
+GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."inventory_stock_movements" TO "service_role";
+GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."inventory_stock_movements" TO "anon";
+GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."inventory_stock_movements" TO "authenticated";
+
+
+
 GRANT ALL ON TABLE "public"."inventory_suppliers" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_suppliers" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_suppliers" TO "service_role";
@@ -13317,6 +14819,16 @@ GRANT ALL ON TABLE "public"."inventory_transactions" TO PUBLIC;
 GRANT ALL ON TABLE "public"."journal_entries" TO "anon";
 GRANT ALL ON TABLE "public"."journal_entries" TO "authenticated";
 GRANT ALL ON TABLE "public"."journal_entries" TO "service_role";
+
+
+
+GRANT ALL ON TABLE "public"."landing_committee" TO "authenticated";
+GRANT SELECT ON TABLE "public"."landing_committee" TO "anon";
+
+
+
+GRANT ALL ON TABLE "public"."landing_settings" TO "authenticated";
+GRANT ALL ON TABLE "public"."landing_settings" TO "anon";
 
 
 
@@ -13492,6 +15004,11 @@ GRANT ALL ON TABLE "public"."scholarship_applications" TO "authenticated";
 
 
 
+GRANT ALL ON TABLE "public"."school_features" TO "authenticated";
+GRANT SELECT ON TABLE "public"."school_features" TO "anon";
+
+
+
 GRANT ALL ON TABLE "public"."school_settings" TO "anon";
 GRANT ALL ON TABLE "public"."school_settings" TO "authenticated";
 GRANT ALL ON TABLE "public"."school_settings" TO "service_role";
@@ -13532,6 +15049,7 @@ GRANT ALL ON TABLE "public"."student_fee_advance" TO "service_role";
 
 GRANT ALL ON TABLE "public"."student_fee_dues" TO "anon";
 GRANT ALL ON TABLE "public"."student_fee_dues" TO "authenticated";
+GRANT SELECT ON TABLE "public"."student_fee_dues" TO "service_role";
 
 
 
