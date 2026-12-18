@@ -1,9 +1,14 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@400;500;600;700&display=swap');
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "../styles/ui.css";
 
 @custom-variant dark (&:is(.dark *));
+
+/* ফন্ট ভ্যারিয়েবল — layout.tsx-এ <html>-এ বসানো next/font ভ্যারিয়েবল ব্যবহার করে */
+@theme inline {
+  --font-sans: var(--font-inter), var(--font-bengali), ui-sans-serif, system-ui, sans-serif;
+  --font-heading: var(--font-poppins), var(--font-bengali), ui-sans-serif, system-ui, sans-serif;
+}
 
 /* =========================
    🎨 DESIGN TOKENS
@@ -62,7 +67,7 @@ html, body, #__next {
 body {
   background-color: hsl(var(--background));
   color: hsl(var(--foreground));
-  font-family: 'Inter', sans-serif;
+  font-family: var(--font-sans);
   min-height: 100vh;
   text-rendering: optimizeLegibility;
 }
@@ -80,9 +85,15 @@ body {
 }
 
 h1, h2, h3, h4, h5, h6 {
-  font-family: 'Poppins', sans-serif;
+  font-family: var(--font-heading);
   font-weight: 600;
   letter-spacing: -0.02em;
+}
+
+/* বাংলা হেডিংয়ে negative letter-spacing যুক্তাক্ষর ভেঙে দেয়, তাই বাংলায় 0 */
+:lang(bn) h1, :lang(bn) h2, :lang(bn) h3,
+:lang(bn) h4, :lang(bn) h5, :lang(bn) h6 {
+  letter-spacing: 0;
 }
 
 /* =========================
@@ -136,23 +147,19 @@ input[type="number"] {
 }
 
 /* =========================
-   DARK MODE - COMPLETE FIXES
+   DARK MODE - SAFE FIXES
+   (শুধু স্পষ্ট gray/white ক্লাসে প্রযোজ্য; dark: ক্লাস ও রঙিন
+   ব্যাকগ্রাউন্ডের সাথে সংঘর্ষ এড়াতে rounded-xl/text-sm বাদ)
 ========================= */
 
 .dark {
   color-scheme: dark;
 }
 
-/* Text Colors */
+/* নিরাপদ টেক্সট কালার: শুধু gray ও একেবারে বেসিক টেক্সট */
 .dark .text-gray-900,
 .dark .text-gray-800,
-.dark .text-gray-700,
-.dark .font-semibold,
-.dark .font-bold,
-.dark .card-title,
-.dark .text-sm,
-.dark .text-xs,
-.dark .uppercase {
+.dark .text-gray-700 {
   color: #f3f4f6 !important;
 }
 
@@ -177,7 +184,7 @@ input[type="number"] {
   color: #fde68a !important;
 }
 
-/* Background Colors - Solid */
+/* Background Colors - Solid (শুধু নির্দিষ্ট gray/white ক্লাস) */
 .dark .bg-secondary,
 .dark [class*="bg-secondary"] {
   background-color: #374151 !important;
@@ -190,7 +197,8 @@ input[type="number"] {
   color: #f3f4f6 !important;
 }
 
-.dark .bg-white {
+/* bg-white-এ dark:bg-* না থাকলে তবেই ধূসর করবে */
+.dark .bg-white:not([class*="dark:bg-"]) {
   background-color: #1f2937 !important;
 }
 
@@ -202,11 +210,9 @@ input[type="number"] {
   background-color: rgba(16, 185, 129, 0.15) !important;
 }
 
-/* Cards - Solid */
+/* Cards: শুধু নির্দিষ্ট opacity ক্লাসে, rounded-xl/2xl নয় */
 .dark .bg-white\/80,
-.dark .bg-gray-900\/80,
-.dark .rounded-2xl,
-.dark .rounded-xl {
+.dark .bg-gray-900\/80 {
   background-color: #1f2937 !important;
   color: #f3f4f6 !important;
 }
@@ -339,15 +345,13 @@ input[type="number"] {
    🏆 প্রিমিয়াম RECEIPT STYLES
 ========================= */
 
-/* রিসিট কন্টেইনার - প্রিমিয়াম লুক */
 #receipt-content {
   background: white !important;
   border-radius: 16px !important;
   box-shadow: 0 20px 35px -10px rgba(0, 0, 0, 0.1) !important;
-  font-family: 'Inter', sans-serif !important;
+  font-family: var(--font-sans) !important;
 }
 
-/* প্রিন্টের জন্য রিসিট স্টাইল ওভাররাইড */
 @media print {
   #receipt-content {
     box-shadow: none !important;
@@ -357,7 +361,6 @@ input[type="number"] {
   }
 }
 
-/* হেডার এলাকা */
 .receipt-header-premium {
   background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
   padding: 20px;
@@ -366,7 +369,6 @@ input[type="number"] {
   color: white;
 }
 
-/* স্টুডেন্ট ডিটেইলস কার্ড */
 .student-details-premium {
   background: linear-gradient(135deg, #f5f7fa 0%, #c3cfe2 100%);
   border-radius: 12px;
@@ -375,7 +377,6 @@ input[type="number"] {
   border: 1px solid rgba(0, 0, 0, 0.05);
 }
 
-/* ফুটার এলাকা */
 .receipt-footer-premium {
   background: linear-gradient(135deg, #f5f7fa 0%, #e4e8f0 100%);
   border-radius: 12px;
@@ -384,7 +385,6 @@ input[type="number"] {
   text-align: center;
 }
 
-/* প্রিমিয়াম টেবিল স্টাইল */
 .receipt-table {
   width: 100%;
   border-collapse: separate;
@@ -416,7 +416,6 @@ input[type="number"] {
   background-color: #f8fafc;
 }
 
-/* ডার্ক মোডে প্রিমিয়াম স্টাইল */
 .dark .receipt-table th {
   background: linear-gradient(135deg, #0d9488 0%, #0f766e 100%);
 }
@@ -438,7 +437,6 @@ input[type="number"] {
   background: linear-gradient(135deg, #1f2937 0%, #111827 100%);
 }
 
-/* ব্যাজ স্টাইল */
 .receipt-badge {
   display: inline-flex;
   align-items: center;
@@ -460,7 +458,6 @@ input[type="number"] {
   color: white;
 }
 
-/* ওয়াটারমার্ক স্টাইল */
 .receipt-watermark {
   position: absolute;
   inset: 0;
@@ -477,7 +474,6 @@ input[type="number"] {
   opacity: 0.3;
 }
 
-/* কপি লেবেল স্টাইল */
 .receipt-copy-label {
   display: inline-block;
   padding: 4px 16px;
@@ -503,7 +499,6 @@ input[type="number"] {
 ========================= */
 
 @media print {
-  /* রিসেট স্টাইল */
   * {
     margin: 0;
     padding: 0;
@@ -516,13 +511,11 @@ input[type="number"] {
     margin: 0 !important;
   }
   
-  /* পৃষ্ঠা সেটআপ */
   @page {
     size: A4;
     margin: 1cm;
   }
   
-  /* প্রিন্টে শুধু রিসিট দেখাবে, বাকি সব লুকাবে */
   .no-print,
   button,
   .dialog-header,
@@ -532,7 +525,6 @@ input[type="number"] {
     display: none !important;
   }
   
-  /* রিসিট কন্টেইনার */
   #receipt-content,
   .receipt-paper {
     width: 100% !important;
@@ -545,14 +537,12 @@ input[type="number"] {
     border-radius: 0 !important;
   }
   
-  /* সব কালার ও ইমেজ প্রিন্টে রাখা */
   * {
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
     color-adjust: exact !important;
   }
   
-  /* ইমেজ সাইজ কন্ট্রোল */
   img {
     max-height: 70px !important;
     width: auto !important;
@@ -570,7 +560,6 @@ input[type="number"] {
     border-radius: 8px !important;
   }
   
-  /* টেবিল স্টাইল - প্রিন্টে */
   table {
     width: 100% !important;
     border-collapse: collapse !important;
@@ -597,7 +586,6 @@ input[type="number"] {
     text-align: center !important;
   }
   
-  /* ব্যাজ প্রিন্ট স্টাইল */
   .receipt-badge {
     display: inline-block !important;
     padding: 2px 10px !important;
@@ -616,7 +604,6 @@ input[type="number"] {
     color: white !important;
   }
   
-  /* কার্ড ও গ্রেডিয়েন্ট প্রিন্টে */
   .bg-gradient-to-r,
   .shadow-xl,
   .shadow-lg,
@@ -625,7 +612,6 @@ input[type="number"] {
     box-shadow: none !important;
   }
   
-  /* পেজ ব্রেক কন্ট্রোল */
   .page-break-inside-avoid {
     page-break-inside: avoid;
   }
@@ -634,7 +620,6 @@ input[type="number"] {
     page-break-before: avoid;
   }
   
-  /* মার্জিন ফিক্স */
   .mt-1 { margin-top: 2px; }
   .mt-2 { margin-top: 4px; }
   .mt-3 { margin-top: 6px; }
@@ -648,14 +633,12 @@ input[type="number"] {
   .p-4 { padding: 8px; }
   .p-6 { padding: 12px; }
   
-  /* ওয়াটারমার্ক প্রিন্টে রাখা */
   .receipt-watermark {
     opacity: 0.05 !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
   
-  /* টেক্সট কালার প্রিন্টে */
   .text-gray-900, .text-gray-800, .text-gray-700 {
     color: #111827 !important;
   }
@@ -672,7 +655,6 @@ input[type="number"] {
     color: #dc2626 !important;
   }
   
-  /* ফন্ট সাইজ ফিক্স */
   .text-xs { font-size: 9px !important; }
   .text-sm { font-size: 10px !important; }
   .text-base { font-size: 11px !important; }
@@ -685,7 +667,6 @@ input[type="number"] {
    🖨️ PDF GENERATION SPECIFIC STYLES
 ========================= */
 
-/* PDF জেনারেশনের জন্য স্পেসিফিক স্টাইল */
 .pdf-export {
   background: white;
   padding: 20px;
@@ -700,7 +681,6 @@ input[type="number"] {
   background-color: #f9fafb !important;
 }
 
-/* PDF প্রিview স্টাইল */
 .pdf-preview {
   width: 210mm;
   min-height: 297mm;
@@ -733,14 +713,12 @@ input[type="number"] {
    🔤 FONT OPTIMIZATION
 ========================= */
 
-/* ফন্ট লোডিং অপটিমাইজেশন */
 @media print {
   body, * {
-    font-family: 'Inter', 'Poppins', 'Segoe UI', Arial, sans-serif !important;
+    font-family: var(--font-sans) !important;
   }
 }
 
-/* ফন্ট স্মুথনেস */
 * {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -800,7 +778,6 @@ input[type="number"] {
    A4 PDF SPECIFIC FIXES
 ========================= */
 
-/* A4 সাইজ ফিক্স */
 .a4-receipt {
   width: 210mm;
   min-height: 297mm;
@@ -810,7 +787,6 @@ input[type="number"] {
   box-sizing: border-box;
 }
 
-/* প্রিন্ট মিডিয়ার জন্য স্পেসিফিক */
 @media print {
   .a4-receipt {
     width: 100%;
@@ -820,24 +796,20 @@ input[type="number"] {
   }
 }
 
-/* টেবিল সেল ফিক্স */
 .receipt-table td, 
 .receipt-table th {
   word-break: break-word;
 }
 
-/* প্রিন্টে পৃষ্ঠার ব্রেক এড়ানো */
 .print-no-break {
   page-break-inside: avoid;
   break-inside: avoid;
 }
 
-/* প্রিমিয়াম রিসিট ফুটার */
 .receipt-footer-premium p {
   margin: 0;
 }
 
-/* লোগোর জন্য */
 .receipt-header-logo img {
   max-height: 60px;
   width: auto;
@@ -920,7 +892,6 @@ input[type="number"] {
    🆕 EXTRA PRINT STYLES - COMPREHENSIVE
    ============================================ */
 
-/* প্রিন্টে লুকানোর ক্লাস */
 @media print {
   .no-print,
   .print-hidden,
@@ -933,12 +904,10 @@ input[type="number"] {
     display: none !important;
   }
 
-  /* প্রিন্টে দেখানোর ক্লাস */
   .print-only {
     display: block !important;
   }
 
-  /* প্রিন্টে পৃষ্ঠার ব্রেক */
   .page-break {
     page-break-before: always !important;
   }
@@ -947,12 +916,10 @@ input[type="number"] {
     page-break-after: always !important;
   }
 
-  /* প্রিন্টে মার্জিন */
   .print-margin {
     margin: 20px !important;
   }
 
-  /* প্রিন্টে টেবিলের সীমানা */
   .print-table {
     border: 1px solid #000 !important;
   }
@@ -968,7 +935,6 @@ input[type="number"] {
     font-weight: bold !important;
   }
 
-  /* প্রিন্টে টেক্সট সাইজ */
   .print-text-sm {
     font-size: 10px !important;
   }
@@ -989,7 +955,6 @@ input[type="number"] {
     font-size: 18px !important;
   }
 
-  /* প্রিন্টে কালার */
   .print-color-emerald {
     color: #059669 !important;
   }

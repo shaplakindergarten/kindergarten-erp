@@ -1,29 +1,47 @@
 // src/app/layout.tsx
 import type { Metadata, Viewport } from "next";
-import { Inter, Plus_Jakarta_Sans, Geist } from "next/font/google";
+import { Inter, Poppins, Noto_Sans_Bengali } from "next/font/google";
 import "./globals.css";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Providers } from "@/providers/query-provider";
 import { Toaster } from "sonner";
 import { createClient } from "@/lib/supabase/server";
 
-const geist = Geist({
-  subsets: ["latin"],
-  variable: "--font-sans",
-});
-
+// ইংরেজি বডি টেক্সট
 const inter = Inter({
   subsets: ["latin"],
   variable: "--font-inter",
+  display: "swap",
 });
 
-const jakarta = Plus_Jakarta_Sans({
+// হেডিং
+const poppins = Poppins({
   subsets: ["latin"],
-  variable: "--font-jakarta",
+  variable: "--font-poppins",
+  weight: ["400", "500", "600", "700"],
+  display: "swap",
+});
+
+// বাংলা ফন্ট — Inter/Poppins-এ বাংলা গ্লিফ নেই, তাই বাংলা অক্ষর এটাতে যায়
+const bengali = Noto_Sans_Bengali({
+  subsets: ["bengali", "latin"],
+  variable: "--font-bengali",
+  weight: ["400", "500", "600", "700"],
+  display: "swap",
 });
 
 // Re-fetch metadata every 60 seconds
 export const revalidate = 60;
+
+// PWA-সংক্রান্ত মেটা (আগে হাতে <head>-এ লেখা ছিল)
+const pwaMeta: Pick<Metadata, "manifest" | "appleWebApp"> = {
+  manifest: "/manifest.json",
+  appleWebApp: {
+    capable: true,
+    title: "KinderERP",
+    statusBarStyle: "black-translucent",
+  },
+};
 
 // ─── Dynamic metadata from Supabase ──────────────────────────
 export async function generateMetadata(): Promise<Metadata> {
@@ -74,7 +92,7 @@ export async function generateMetadata(): Promise<Metadata> {
       title,
       description,
       keywords,
-      manifest: "/manifest.json",
+      ...pwaMeta,
       icons: {
         icon: favicon ? [{ url: favicon }] : undefined,
         apple: favicon || "/icons/icon-192x192.png",
@@ -92,7 +110,7 @@ export async function generateMetadata(): Promise<Metadata> {
   return {
     title,
     description,
-    manifest: "/manifest.json",
+    ...pwaMeta,
     icons: { apple: "/icons/icon-192x192.png" },
   };
 }
@@ -100,6 +118,8 @@ export async function generateMetadata(): Promise<Metadata> {
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
+  viewportFit: "cover",
+  themeColor: "#4f46e5",
 };
 
 export default function RootLayout({
@@ -108,20 +128,15 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" suppressHydrationWarning>
-      <head>
-        <meta charSet="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-        <meta name="theme-color" content="#4f46e5" />
-        <meta name="mobile-web-app-capable" content="yes" />
-        <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-        <meta name="apple-mobile-web-app-title" content="KinderERP" />
-        <link rel="manifest" href="/manifest.json" />
-        <link rel="apple-touch-icon" href="/icons/icon-192x192.png" />
-      </head>
-
+    // ফন্ট ভ্যারিয়েবল অবশ্যই <html>-এ বসাতে হবে, <body>-তে নয়।
+    // নইলে globals.css-এর :root-লেভেল --font-sans ভ্যারিয়েবল ফন্ট খুঁজে পায় না।
+    <html
+      lang="bn"
+      className={`${inter.variable} ${poppins.variable} ${bengali.variable}`}
+      suppressHydrationWarning
+    >
       <body
-        className={`${inter.variable} ${jakarta.variable} ${geist.variable} font-sans antialiased bg-background text-foreground`}
+        className="font-sans antialiased bg-background text-foreground"
         suppressHydrationWarning
       >
         <Providers>
