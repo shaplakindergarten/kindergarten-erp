@@ -128,19 +128,56 @@ export async function getAcademicYears() {
 
 export async function createAcademicYear(year: Partial<AcademicYear>) {
   const supabase = createClient()
+
+  const trimmedName = year.year_name?.trim()
+  if (!trimmedName) {
+    throw new Error('Year name আবশ্যক')
+  }
+
+  // ① unique_year_name constraint আগেই চেক — 409 এর বদলে স্পষ্ট মেসেজ
+  const { data: existing, error: checkErr } = await supabase
+    .from('academic_years')
+    .select('id, year_name')
+    .eq('year_name', trimmedName)
+    .maybeSingle()
+
+  if (checkErr) throw checkErr
+
+  if (existing) {
+    throw new Error(
+      `"${trimmedName}" নামে একটি session আগেই আছে (ID: ${existing.id})। ` +
+        `নতুন বানাতে চাইলে অন্য নাম দিন, বা ওই row-টা Edit করুন।`
+    )
+  }
+
+  // ② is_current=true করলে আগের সব current-কে false করো
+  if (year.is_current) {
+    const { error: unsetErr } = await supabase
+      .from('academic_years')
+      .update({ is_current: false })
+      .eq('is_current', true)
+
+    if (unsetErr) throw unsetErr
+  }
+
+  // ③ insert
   const { data, error } = await supabase
     .from('academic_years')
     .insert({
-      year_name: year.year_name,
-      name: year.year_name,
-      start_date: year.start_date,
-      end_date: year.end_date,
+      year_name: trimmedName,
+      name: trimmedName,
+      start_date: year.start_date || null,
+      end_date: year.end_date || null,
       is_current: year.is_current || false,
       is_active: true,
     })
     .select()
     .single()
-  if (error) throw error
+
+  if (error) {
+    console.error('[createAcademicYear] Insert failed:', error)
+    throw error
+  }
   return data
 }
 
@@ -149,28 +186,125 @@ export async function updateAcademicYear(
   year: Partial<AcademicYear>
 ) {
   const supabase = createClient()
+
+  const trimmedName = year.year_name?.trim()
+
+  // ① অন্য কোনো row-তে একই year_name আছে কিনা চেক (নিজেকে বাদ দিয়ে)
+  if (trimmedName) {
+    const { data: conflict, error: checkErr } = await supabase
+      .from('academic_years')
+      .select('id, year_name')
+      .eq('year_name', trimmedName)
+      .neq('id', id)
+      .maybeSingle()
+
+    if (checkErr) throw checkErr
+
+    if (conflict) {
+      throw new Error(
+        `"${trimmedName}" নামে অন্য একটি session আছে (ID: ${conflict.id})। ` +
+          `একই নাম দুইবার ব্যবহার করা যাবে না।`
+      )
+    }
+  }
+
+  // ② is_current=true করলে অন্য সব current-কে false করো
+  if (year.is_current) {
+    const { error: unsetErr } = await supabase
+      .from('academic_years')
+      .update({ is_current: false })
+      .eq('is_current', true)
+      .neq('id', id)
+
+    if (unsetErr) throw unsetErr
+  }
+
+  // ③ update — ⚠️ name কলামও আপডেট হচ্ছে (আগে মিসিং ছিল)
   const { data, error } = await supabase
     .from('academic_years')
     .update({
-      year_name: year.year_name,
-      start_date: year.start_date,
-      end_date: year.end_date,
+      year_name: trimmedName,
+      name: trimmedName, // ← এটা আগে ছিল না
+      start_date: year.start_date || null,
+      end_date: year.end_date || null,
       is_current: year.is_current,
     })
     .eq('id', id)
     .select()
     .single()
-  if (error) throw error
+
+  if (error) {
+    console.error('[updateAcademicYear] Update failed:', error)
+    throw error
+  }
   return data
 }
 
 export async function deleteAcademicYear(id: string) {
   const supabase = createClient()
+
+  // ① RPC দিয়ে সব blocking FK dependency (NO ACTION / RESTRICT) একবারে খুঁজে নাও
+  const { data: deps, error: depErr } = await supabase.rpc(
+    'get_academic_year_dependencies',
+    { year_id: id }
+  )
+
+  if (depErr) {
+    console.error('[deleteAcademicYear] Dependency check failed:', depErr)
+    // RPC না চললে নিচের delete attempt + fallback কাজ করবে
+  }
+
+  if (deps && deps.length > 0) {
+    // একই টেবিলের একাধিক FK থাকতে পারে (যেমন year_rollover_log)
+    // তাই table_name অনুযায়ী group করি
+    const grouped = new Map<string, { count: number; columns: string[] }>()
+    for (const d of deps as any[]) {
+      const prev = grouped.get(d.table_name)
+      if (prev) {
+        prev.count = Math.max(prev.count, Number(d.row_count))
+        prev.columns.push(d.column_name)
+      } else {
+        grouped.set(d.table_name, {
+          count: Number(d.row_count),
+          columns: [d.column_name],
+        })
+      }
+    }
+
+    const summary = Array.from(grouped.entries())
+      .map(([tbl, info]) => `• ${tbl} — ${info.count}টি row (${info.columns.join(', ')})`)
+      .join('\n')
+
+    throw new Error(
+      `এই session ডিলিট করা যাচ্ছে না — নিচের টেবিলগুলো এখনো refer করছে:\n\n` +
+        `${summary}\n\n` +
+        `আগে সেগুলোর ডেটা মুছুন বা অন্য session-এ সরান, তারপর আবার ডিলিট করুন।`
+    )
+  }
+
+  // ② delete attempt — CASCADE / SET NULL টেবিলগুলো আপনাআপনি handle হবে
   const { error } = await supabase
     .from('academic_years')
     .delete()
     .eq('id', id)
-  if (error) throw error
+
+  if (error) {
+    console.error('[deleteAcademicYear] Delete failed:', error)
+
+    // ③ Fallback — RPC মিস হলেও FK error থেকে টেবিলের নাম বের করে দাও
+    if (error.code === '23503') {
+      const match = error.message.match(
+        /constraint "([^"]+)" on table "([^"]+)"/
+      )
+      if (match) {
+        throw new Error(
+          `"${match[2]}" টেবিল এখনো এই session-কে refer করছে। ` +
+            `আগে সেখান থেকে এই session-এর ডেটা মুছুন বা সরান।`
+        )
+      }
+    }
+    throw error
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════
