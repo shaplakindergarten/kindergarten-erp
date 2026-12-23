@@ -24,7 +24,9 @@ import {
   EyeOff,
 } from "lucide-react";
 import { toast } from "sonner";
-import { updateProfile, uploadAvatar, changePassword } from "./actions";
+import { updateProfile, changePassword } from "./actions";
+import { PhotoUpload } from "@/components/PhotoUpload";
+import { createClient } from "@/lib/supabase/client";
 
 interface UserData {
   id: string;
@@ -68,33 +70,15 @@ export default function ProfileClient({ user: initialUser }: { user: UserData })
 
   const roleDisplay = user.role.charAt(0).toUpperCase() + user.role.slice(1);
 
-  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (file.size > 3 * 1024 * 1024) {
-      toast.error("ছবি ৩MB এর কম হতে হবে");
-      return;
+  const handlePhotoUploaded = async (url: string) => {
+    const supabase = createClient();
+    const { data: { user: authUser } } = await supabase.auth.getUser();
+    if (authUser) {
+      await supabase.from("profiles").update({ avatar_url: url, updated_at: new Date().toISOString() }).eq("id", authUser.id);
+      await supabase.from("staff").update({ photo_url: url }).eq("user_id", authUser.id);
     }
-
-    if (!["image/png", "image/jpeg", "image/jpg", "image/webp"].includes(file.type)) {
-      toast.error("শুধু PNG, JPG, JPEG, WebP allowed");
-      return;
-    }
-
-    setUploading(true);
-    const result = await uploadAvatar(file);
-    setUploading(false);
-
-    if (result.error) {
-      toast.error(result.error);
-      return;
-    }
-    if (result.url) {
-      setUser({ ...user, avatar: result.url });
-      toast.success("প্রোফাইল ছবি আপডেট হয়েছে!");
-    }
-    e.target.value = "";
+    setUser({ ...user, avatar: url });
+    toast.success("প্রোফাইল ছবি আপডেট হয়েছে!");
   };
 
   return (
@@ -121,31 +105,13 @@ export default function ProfileClient({ user: initialUser }: { user: UserData })
           <div className="flex flex-col sm:flex-row items-center sm:items-end gap-4 sm:gap-5 text-center sm:text-left w-full sm:w-auto">
             {/* Avatar */}
             <div className="relative group shrink-0">
-              <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full border-[3px] border-white dark:border-slate-900 bg-gradient-to-br from-purple-500 to-indigo-600 text-white font-bold text-3xl sm:text-4xl flex items-center justify-center shadow-xl ring-2 ring-purple-100 dark:ring-purple-950 overflow-hidden">
-                {user.avatar ? (
-                  <img src={user.avatar} alt={user.name} className="w-full h-full object-cover" />
-                ) : (
-                  user.name.charAt(0).toUpperCase()
-                )}
-              </div>
-              <label
-                htmlFor="avatar-upload"
-                className="absolute inset-0 rounded-full bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center cursor-pointer text-white"
-                title="ছবি পরিবর্তন করুন (সর্বোচ্চ 3MB)"
-              >
-                {uploading ? (
-                  <Loader2 className="w-6 h-6 animate-spin" />
-                ) : (
-                  <Camera className="w-6 h-6" />
-                )}
-              </label>
-              <input
-                id="avatar-upload"
-                type="file"
-                accept="image/png,image/jpeg,image/jpg,image/webp"
-                onChange={handleAvatarUpload}
-                disabled={uploading}
-                className="hidden"
+              <PhotoUpload
+                key={user.avatar ?? "none"}
+                value={user.avatar}
+                onChange={handlePhotoUploaded}
+                bucket="staff-documents"
+                folder="staff/"
+                maxSizeMB={3}
               />
             </div>
 

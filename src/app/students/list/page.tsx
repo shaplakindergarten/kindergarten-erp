@@ -163,8 +163,8 @@ function StudentsListContent() {
       class_id: searchParams.get("class_id") ?? "all",
       section_id: searchParams.get("section_id") ?? "all",
       status: searchParams.get("status") ?? "all",
-      sort_by: searchParams.get("sort_by") ?? "created_at",
-      sort_order: (searchParams.get("sort_order") as "asc" | "desc") ?? "desc",
+      sort_by: searchParams.get("sort_by") ?? "default",
+      sort_order: (searchParams.get("sort_order") as "asc" | "desc") ?? "asc",
     },
   });
 
@@ -617,8 +617,8 @@ function StudentsListContent() {
                   setValue("class_id", "all");
                   setValue("section_id", "all");
                   setValue("status", "all");
-                  setValue("sort_by", "created_at");
-                  setValue("sort_order", "desc");
+                  setValue("sort_by", "default");
+                  setValue("sort_order", "asc");
                   setSelectedYearId(null);
                   const params = new URLSearchParams(searchParams.toString());
                   params.delete("year");

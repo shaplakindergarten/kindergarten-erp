@@ -13,44 +13,10 @@ SET client_min_messages = warning;
 SET row_security = off;
 
 
-CREATE EXTENSION IF NOT EXISTS "pg_cron" WITH SCHEMA "pg_catalog";
-
-
-
-
-
-
+CREATE SCHEMA IF NOT EXISTS "public";
 
 
 ALTER SCHEMA "public" OWNER TO "postgres";
-
-
-CREATE EXTENSION IF NOT EXISTS "pg_stat_statements" WITH SCHEMA "extensions";
-
-
-
-
-
-
-CREATE EXTENSION IF NOT EXISTS "pgcrypto" WITH SCHEMA "extensions";
-
-
-
-
-
-
-CREATE EXTENSION IF NOT EXISTS "supabase_vault" WITH SCHEMA "vault";
-
-
-
-
-
-
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA "extensions";
-
-
-
-
 
 
 CREATE OR REPLACE FUNCTION "public"."adjust_advance_on_new_dues"("p_student_id" "uuid", "p_academic_year_id" "uuid") RETURNS "jsonb"
@@ -460,200 +426,159 @@ DECLARE
   v_class_id UUID;
   v_section_id UUID;
   v_student_id TEXT;
-  v_admission_no TEXT;
   v_serial INTEGER;
+  v_class_prefix TEXT;
+  v_year_prefix TEXT;
+  v_current_year_id UUID;
   v_errors TEXT[] := '{}';
   v_success_count INTEGER := 0;
   v_failed_count INTEGER := 0;
-  v_result JSONB;
-  v_batch_size INTEGER := 100;
   v_counter INTEGER := 0;
   v_class_map JSONB;
   v_section_map JSONB;
 BEGIN
-  -- Create temporary table for batch insert
-  CREATE TEMP TABLE temp_students (
-    student_id TEXT,
-    admission_no TEXT,
-    name TEXT,
-    name_bn TEXT,
-    father_name TEXT,
-    father_name_bn TEXT,
-    mother_name TEXT,
-    mother_name_bn TEXT,
-    dob DATE,
-    birth_cert_no TEXT,
-    blood_group TEXT,
-    particular_disease TEXT,
-    gender TEXT,
-    contact TEXT,
-    village TEXT,
-    post_office TEXT,
-    police_station TEXT,
-    district TEXT,
-    class_roll TEXT,
-    class_id UUID,
-    section_id UUID,
-    fathers_contact TEXT,
-    mothers_contact TEXT,
-    email TEXT,
-    whatsapp TEXT,
-    father_nid_no TEXT,
-    mother_nid_no TEXT,
-    status TEXT DEFAULT 'active',
-    academic_year_id UUID,
-    created_at TIMESTAMP DEFAULT NOW()
-  );
+  -- ── Academic year (id + 4-digit prefix) ──
+  SELECT
+    ay.id,
+    COALESCE(
+      SUBSTRING(ay.year_name FROM '^\d{4}'),
+      EXTRACT(YEAR FROM ay.start_date)::TEXT
+    )
+  INTO v_current_year_id, v_year_prefix
+  FROM academic_years ay
+  WHERE ay.is_current = true
+  LIMIT 1;
 
-  -- Load class mapping
-  SELECT JSONB_OBJECT_AGG(LOWER(name), id) INTO v_class_map
-  FROM classes;
+  IF v_current_year_id IS NULL OR v_year_prefix IS NULL THEN
+    RAISE EXCEPTION 'No current academic year found — cannot generate student_id';
+  END IF;
 
-  -- Load section mapping
-  SELECT JSONB_OBJECT_AGG(
-    LOWER(s.name) || '_' || c.id::TEXT,
-    s.id
-  ) INTO v_section_map
+  -- ── Class / section maps ──
+  SELECT JSONB_OBJECT_AGG(LOWER(c.name), c.id)
+  INTO v_class_map
+  FROM classes c;
+
+  SELECT JSONB_OBJECT_AGG(LOWER(s.name) || '_' || c.id::TEXT, s.id)
+  INTO v_section_map
   FROM sections s
   JOIN classes c ON c.id = s.class_id;
 
-  -- Process each student
   FOR v_student IN SELECT * FROM jsonb_array_elements(students_data)
   LOOP
     v_counter := v_counter + 1;
-    
+
     BEGIN
-      -- Get or create student_id
-      v_student_id := v_student->>'student_id';
-      IF v_student_id IS NULL OR v_student_id = '' THEN
-        -- Generate student_id
-        SELECT COALESCE(MAX(CAST(SUBSTRING(student_id FROM '(\d+)$') AS INTEGER)), 0) + 1
-        INTO v_serial
-        FROM students
-        WHERE student_id LIKE (
-          (EXTRACT(YEAR FROM NOW())::TEXT) || 
-          UPPER(LEFT(v_student->>'class_name', 1)) || '%'
-        );
-        
-        v_student_id := (EXTRACT(YEAR FROM NOW())::TEXT) || 
-                       UPPER(LEFT(v_student->>'class_name', 1)) || 
-                       LPAD(v_serial::TEXT, 3, '0');
-      END IF;
-
-      -- Get class ID
-      v_class_id := v_class_map->>LOWER(v_student->>'class_name');
+      -- Class lookup
+      v_class_id := (v_class_map ->> LOWER(COALESCE(v_student ->> 'class_name', '')))::UUID;
       IF v_class_id IS NULL THEN
-        v_errors := v_errors || ('Row ' || v_counter || ': Class "' || v_student->>'class_name' || '" not found');
-        v_failed_count := v_failed_count + 1;
-        CONTINUE;
+        RAISE EXCEPTION 'Class "%" not found', COALESCE(v_student ->> 'class_name', '(empty)');
       END IF;
 
-      -- Get section ID
-      v_section_id := v_section_map->>(
-        LOWER(v_student->>'section_name') || '_' || v_class_id::TEXT
-      );
+      -- Section lookup
+      v_section_id := (v_section_map ->> (
+        LOWER(COALESCE(v_student ->> 'section_name', '')) || '_' || v_class_id::TEXT
+      ))::UUID;
       IF v_section_id IS NULL THEN
-        v_errors := v_errors || ('Row ' || v_counter || ': Section "' || v_student->>'section_name' || '" not found');
-        v_failed_count := v_failed_count + 1;
-        CONTINUE;
+        RAISE EXCEPTION 'Section "%" not found in class "%"',
+          COALESCE(v_student ->> 'section_name', '(empty)'),
+          COALESCE(v_student ->> 'class_name', '(empty)');
       END IF;
 
-      -- Check for duplicate
+      -- Duplicate check
       IF EXISTS (
-        SELECT 1 FROM students 
-        WHERE LOWER(name) = LOWER(v_student->>'name')
-        AND LOWER(father_name) = LOWER(v_student->>'father_name')
-        AND LOWER(mother_name) = LOWER(v_student->>'mother_name')
+        SELECT 1 FROM students
+        WHERE LOWER(name) = LOWER(v_student ->> 'name')
+          AND LOWER(father_name) = LOWER(v_student ->> 'father_name')
+          AND LOWER(mother_name) = LOWER(v_student ->> 'mother_name')
       ) THEN
-        v_errors := v_errors || ('Row ' || v_counter || ': Duplicate student found - ' || v_student->>'name');
-        v_failed_count := v_failed_count + 1;
-        CONTINUE;
+        RAISE EXCEPTION 'Duplicate student: %', v_student ->> 'name';
       END IF;
 
-      -- Generate admission_no
-      SELECT 'ERP-' || EXTRACT(YEAR FROM NOW())::TEXT || '-' || 
-             LPAD((COALESCE(MAX(CAST(SUBSTRING(admission_no FROM '-(\d+)$') AS INTEGER)), 0) + 1)::TEXT, 3, '0')
-      INTO v_admission_no
-      FROM students
-      WHERE admission_no LIKE 'ERP-' || EXTRACT(YEAR FROM NOW())::TEXT || '-%';
+      -- Class prefix (first uppercase character)
+      v_class_prefix := UPPER(LEFT(COALESCE(v_student ->> 'class_name', 'X'), 1));
 
-      -- Insert into temp table
-      INSERT INTO temp_students (
-        student_id, admission_no, name, name_bn, father_name, father_name_bn,
-        mother_name, mother_name_bn, dob, birth_cert_no, blood_group,
-        particular_disease, gender, contact, village, post_office,
-        police_station, district, class_roll, class_id, section_id,
-        fathers_contact, mothers_contact, email, whatsapp,
-        father_nid_no, mother_nid_no, status, academic_year_id
+      -- Next serial for {year}-{class}- prefix
+      SELECT COALESCE(
+        MAX(CAST(SUBSTRING(student_id FROM '(\d+)$') AS INTEGER)), 0
+      ) + 1
+      INTO v_serial
+      FROM students
+      WHERE student_id LIKE (v_year_prefix || '-' || v_class_prefix || '-%');
+
+      -- Final student_id
+      v_student_id := v_year_prefix || '-' || v_class_prefix || '-' ||
+                      LPAD(v_serial::TEXT, 3, '0');
+
+      -- Insert
+      INSERT INTO students (
+        organization_id, user_id,
+        student_id,
+        name, name_bn,
+        father_name, father_name_bn,
+        mother_name, mother_name_bn,
+        dob, birth_cert_no, blood_group, particular_disease,
+        gender, contact,
+        village, post_office, police_station, district,
+        class_id, section_id, class_roll,
+        academic_year_id, admission_date,
+        fathers_contact, mothers_contact,
+        email, whatsapp,
+        father_nid_no, mother_nid_no,
+        status
       ) VALUES (
+        NULL, user_id,
         v_student_id,
-        v_admission_no,
-        v_student->>'name',
-        v_student->>'name_bn',
-        v_student->>'father_name',
-        v_student->>'father_name_bn',
-        v_student->>'mother_name',
-        v_student->>'mother_name_bn',
-        (v_student->>'dob')::DATE,
-        v_student->>'birth_cert_no',
-        v_student->>'blood_group',
-        v_student->>'particular_disease',
-        v_student->>'gender',
-        v_student->>'contact',
-        v_student->>'village',
-        v_student->>'post_office',
-        v_student->>'police_station',
-        v_student->>'district',
-        v_student->>'class_roll',
-        v_class_id,
-        v_section_id,
-        v_student->>'fathers_contact',
-        v_student->>'mothers_contact',
-        v_student->>'email',
-        v_student->>'whatsapp',
-        v_student->>'father_nid_no',
-        v_student->>'mother_nid_no',
-        'active',
-        (SELECT id FROM academic_years WHERE is_current = true LIMIT 1)
+        v_student ->> 'name', NULLIF(v_student ->> 'name_bn', ''),
+        v_student ->> 'father_name', NULLIF(v_student ->> 'father_name_bn', ''),
+        v_student ->> 'mother_name', NULLIF(v_student ->> 'mother_name_bn', ''),
+        (v_student ->> 'dob')::DATE,
+        NULLIF(v_student ->> 'birth_cert_no', ''),
+        NULLIF(v_student ->> 'blood_group', ''),
+        NULLIF(v_student ->> 'particular_disease', ''),
+        v_student ->> 'gender',
+        v_student ->> 'contact',
+        NULLIF(v_student ->> 'village', ''),
+        NULLIF(v_student ->> 'post_office', ''),
+        NULLIF(v_student ->> 'police_station', ''),
+        NULLIF(v_student ->> 'district', ''),
+        v_class_id, v_section_id,
+        NULLIF(v_student ->> 'class_roll', ''),
+        v_current_year_id, CURRENT_DATE,
+        NULLIF(v_student ->> 'fathers_contact', ''),
+        NULLIF(v_student ->> 'mothers_contact', ''),
+        NULLIF(v_student ->> 'email', ''),
+        NULLIF(v_student ->> 'whatsapp', ''),
+        NULLIF(v_student ->> 'father_nid_no', ''),
+        NULLIF(v_student ->> 'mother_nid_no', ''),
+        'active'
       );
 
       v_success_count := v_success_count + 1;
 
-      -- Batch insert every 100 rows
-      IF v_counter % v_batch_size = 0 THEN
-        INSERT INTO students SELECT * FROM temp_students;
-        TRUNCATE temp_students;
-      END IF;
-
     EXCEPTION WHEN OTHERS THEN
-      v_errors := v_errors || ('Row ' || v_counter || ': ' || SQLERRM);
+      v_errors := array_append(
+        v_errors,
+        'Row ' || (v_counter + 1) || ': ' || SQLERRM
+      );
       v_failed_count := v_failed_count + 1;
     END;
   END LOOP;
 
-  -- Insert remaining records
-  IF EXISTS (SELECT 1 FROM temp_students) THEN
-    INSERT INTO students SELECT * FROM temp_students;
-  END IF;
-
-  -- Clean up
-  DROP TABLE temp_students;
-
-  -- Return result
-  v_result := JSONB_BUILD_OBJECT(
+  RETURN jsonb_build_object(
     'success', v_success_count > 0,
     'total', v_success_count + v_failed_count,
     'imported', v_success_count,
     'failed', v_failed_count,
-    'errors', v_errors,
-    'message', CASE 
-      WHEN v_success_count > 0 AND v_failed_count = 0 THEN 'All students imported successfully'
-      WHEN v_success_count > 0 AND v_failed_count > 0 THEN v_success_count || ' students imported, ' || v_failed_count || ' failed'
-      ELSE 'Import failed'
+    'errors', to_jsonb(v_errors),
+    'message', CASE
+      WHEN v_success_count > 0 AND v_failed_count = 0 THEN
+        v_success_count || ' students imported (prefix: ' || v_year_prefix || ')'
+      WHEN v_success_count > 0 AND v_failed_count > 0 THEN
+        v_success_count || ' imported, ' || v_failed_count || ' failed'
+      ELSE
+        'Import failed'
     END
   );
-
-  RETURN v_result;
 END;
 $_$;
 
@@ -4266,6 +4191,52 @@ $$;
 
 
 ALTER FUNCTION "public"."generate_term_result"("p_term_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."get_academic_year_dependencies"("year_id" "uuid") RETURNS TABLE("table_name" "text", "column_name" "text", "row_count" bigint, "delete_rule" "text")
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO 'public'
+    AS $_$
+DECLARE
+  tbl record;
+  cnt bigint;
+BEGIN
+  FOR tbl IN
+    SELECT
+      tc.table_name,
+      kcu.column_name,
+      rc.delete_rule
+    FROM information_schema.table_constraints tc
+    JOIN information_schema.key_column_usage kcu
+      ON tc.constraint_name = kcu.constraint_name
+    JOIN information_schema.constraint_column_usage ccu
+      ON tc.constraint_name = ccu.constraint_name
+    JOIN information_schema.referential_constraints rc
+      ON tc.constraint_name = rc.constraint_name
+    WHERE tc.constraint_type = 'FOREIGN KEY'
+      AND ccu.table_name = 'academic_years'
+      AND ccu.column_name = 'id'
+      AND tc.table_schema = 'public'
+      AND rc.delete_rule IN ('NO ACTION', 'RESTRICT')
+  LOOP
+    EXECUTE format(
+      'SELECT count(*) FROM public.%I WHERE %I = $1',
+      tbl.table_name, tbl.column_name
+    ) INTO cnt USING year_id;
+
+    IF cnt > 0 THEN
+      table_name := tbl.table_name;
+      column_name := tbl.column_name;
+      row_count := cnt;
+      delete_rule := tbl.delete_rule;
+      RETURN NEXT;
+    END IF;
+  END LOOP;
+END;
+$_$;
+
+
+ALTER FUNCTION "public"."get_academic_year_dependencies"("year_id" "uuid") OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."get_all_student_due_details"("p_academic_year_id" "uuid" DEFAULT NULL::"uuid", "p_class_id" "uuid" DEFAULT NULL::"uuid", "p_section_id" "uuid" DEFAULT NULL::"uuid", "p_status" "text" DEFAULT 'active'::"text") RETURNS TABLE("student_id" "uuid", "admission_no" "text", "student_name" "text", "class_name" "text", "section_name" "text", "month" "text", "category_name" "text", "expected_amount" numeric, "paid_amount" numeric, "due_amount" numeric, "fine_amount" numeric, "discount_amount" numeric, "status" "text", "due_date" "date", "is_advance" boolean, "days_overdue" integer, "total_due" numeric, "net_due" numeric)
@@ -9616,6 +9587,10 @@ CREATE TABLE IF NOT EXISTS "public"."landing_settings" (
     "medium_title" "text" DEFAULT 'বাংলা ও ইংরেজি'::"text",
     "medium_subtitle" "text" DEFAULT '(প্রাথমিক মাধ্যম)'::"text",
     "medium_quote" "text" DEFAULT 'মাতৃভাষার ভিত্তিতে ইংরেজিতে দক্ষতা, এটাই আমাদের লক্ষ্য।'::"text",
+    "hero_image_url_1" "text",
+    "hero_image_url_2" "text",
+    "hero_image_url_3" "text",
+    "hero_image_url_4" "text",
     CONSTRAINT "landing_settings_singleton" CHECK (("id" = 1))
 );
 
@@ -12412,7 +12387,7 @@ ALTER TABLE ONLY "public"."compiled_results"
 
 
 ALTER TABLE ONLY "public"."exam_settings_new"
-    ADD CONSTRAINT "exam_settings_new_academic_year_id_fkey" FOREIGN KEY ("academic_year_id") REFERENCES "public"."academic_years"("id");
+    ADD CONSTRAINT "exam_settings_new_academic_year_id_fkey" FOREIGN KEY ("academic_year_id") REFERENCES "public"."academic_years"("id") ON DELETE CASCADE;
 
 
 
@@ -12602,7 +12577,7 @@ ALTER TABLE ONLY "public"."journal_entries"
 
 
 ALTER TABLE ONLY "public"."grading_rules"
-    ADD CONSTRAINT "grading_rules_academic_year_id_fkey" FOREIGN KEY ("academic_year_id") REFERENCES "public"."academic_years"("id");
+    ADD CONSTRAINT "grading_rules_academic_year_id_fkey" FOREIGN KEY ("academic_year_id") REFERENCES "public"."academic_years"("id") ON DELETE CASCADE;
 
 
 
@@ -14106,199 +14081,12 @@ CREATE POLICY "vouchers_admin_accountant_all" ON "public"."vouchers" TO "authent
 ALTER TABLE "public"."year_rollover_log" ENABLE ROW LEVEL SECURITY;
 
 
-
-
-ALTER PUBLICATION "supabase_realtime" OWNER TO "postgres";
-
-
-
-
-
-
-ALTER PUBLICATION "supabase_realtime" ADD TABLE ONLY "public"."fee_payments";
-
-
-
-ALTER PUBLICATION "supabase_realtime" ADD TABLE ONLY "public"."students";
-
-
-
-
-
-
 REVOKE USAGE ON SCHEMA "public" FROM PUBLIC;
 GRANT ALL ON SCHEMA "public" TO PUBLIC;
 GRANT USAGE ON SCHEMA "public" TO "anon";
 GRANT USAGE ON SCHEMA "public" TO "authenticated";
 GRANT USAGE ON SCHEMA "public" TO "service_role";
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+GRANT USAGE ON SCHEMA "public" TO "backup_user";
 
 
 
@@ -14417,36 +14205,17 @@ GRANT ALL ON FUNCTION "public"."sync_voucher_to_finance"("p_voucher_id" "uuid") 
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 GRANT ALL ON TABLE "public"."academic_years" TO "anon";
 GRANT ALL ON TABLE "public"."academic_years" TO "authenticated";
 GRANT ALL ON TABLE "public"."academic_years" TO "service_role";
 GRANT ALL ON TABLE "public"."academic_years" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."academic_years" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."account_credentials" TO "authenticated";
 GRANT ALL ON TABLE "public"."account_credentials" TO "service_role";
+GRANT SELECT ON TABLE "public"."account_credentials" TO "backup_user";
 
 
 
@@ -14454,12 +14223,14 @@ GRANT ALL ON TABLE "public"."staff" TO "anon";
 GRANT ALL ON TABLE "public"."staff" TO "authenticated";
 GRANT ALL ON TABLE "public"."staff" TO "service_role";
 GRANT ALL ON TABLE "public"."staff" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."staff" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."active_staff" TO "anon";
 GRANT ALL ON TABLE "public"."active_staff" TO "authenticated";
 GRANT ALL ON TABLE "public"."active_staff" TO "service_role";
+GRANT SELECT ON TABLE "public"."active_staff" TO "backup_user";
 
 
 
@@ -14467,6 +14238,7 @@ GRANT ALL ON TABLE "public"."address_districts" TO "anon";
 GRANT ALL ON TABLE "public"."address_districts" TO "authenticated";
 GRANT ALL ON TABLE "public"."address_districts" TO "service_role";
 GRANT ALL ON TABLE "public"."address_districts" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."address_districts" TO "backup_user";
 
 
 
@@ -14474,6 +14246,7 @@ GRANT ALL ON TABLE "public"."address_police_stations" TO "anon";
 GRANT ALL ON TABLE "public"."address_police_stations" TO "authenticated";
 GRANT ALL ON TABLE "public"."address_police_stations" TO "service_role";
 GRANT ALL ON TABLE "public"."address_police_stations" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."address_police_stations" TO "backup_user";
 
 
 
@@ -14481,6 +14254,7 @@ GRANT ALL ON TABLE "public"."address_post_offices" TO "anon";
 GRANT ALL ON TABLE "public"."address_post_offices" TO "authenticated";
 GRANT ALL ON TABLE "public"."address_post_offices" TO "service_role";
 GRANT ALL ON TABLE "public"."address_post_offices" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."address_post_offices" TO "backup_user";
 
 
 
@@ -14488,6 +14262,7 @@ GRANT ALL ON TABLE "public"."address_villages" TO "anon";
 GRANT ALL ON TABLE "public"."address_villages" TO "authenticated";
 GRANT ALL ON TABLE "public"."address_villages" TO "service_role";
 GRANT ALL ON TABLE "public"."address_villages" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."address_villages" TO "backup_user";
 
 
 
@@ -14495,23 +14270,27 @@ GRANT ALL ON TABLE "public"."advance_installments" TO "anon";
 GRANT ALL ON TABLE "public"."advance_installments" TO "authenticated";
 GRANT ALL ON TABLE "public"."advance_installments" TO "service_role";
 GRANT ALL ON TABLE "public"."advance_installments" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."advance_installments" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."advance_payments" TO "anon";
 GRANT ALL ON TABLE "public"."advance_payments" TO "authenticated";
+GRANT SELECT ON TABLE "public"."advance_payments" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."attendance_holidays" TO "anon";
 GRANT ALL ON TABLE "public"."attendance_holidays" TO "authenticated";
 GRANT ALL ON TABLE "public"."attendance_holidays" TO "service_role";
+GRANT SELECT ON TABLE "public"."attendance_holidays" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."attendance_settings" TO "anon";
 GRANT ALL ON TABLE "public"."attendance_settings" TO "authenticated";
 GRANT ALL ON TABLE "public"."attendance_settings" TO "service_role";
+GRANT SELECT ON TABLE "public"."attendance_settings" TO "backup_user";
 
 
 
@@ -14519,18 +14298,21 @@ GRANT ALL ON TABLE "public"."audit_logs" TO "anon";
 GRANT ALL ON TABLE "public"."audit_logs" TO "authenticated";
 GRANT ALL ON TABLE "public"."audit_logs" TO "service_role";
 GRANT ALL ON TABLE "public"."audit_logs" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."audit_logs" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."certificate_templates" TO "anon";
 GRANT ALL ON TABLE "public"."certificate_templates" TO "authenticated";
 GRANT ALL ON TABLE "public"."certificate_templates" TO "service_role";
+GRANT SELECT ON TABLE "public"."certificate_templates" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."chart_of_accounts" TO "anon";
 GRANT ALL ON TABLE "public"."chart_of_accounts" TO "authenticated";
 GRANT ALL ON TABLE "public"."chart_of_accounts" TO "service_role";
+GRANT SELECT ON TABLE "public"."chart_of_accounts" TO "backup_user";
 
 
 
@@ -14538,12 +14320,14 @@ GRANT ALL ON TABLE "public"."classes" TO "anon";
 GRANT ALL ON TABLE "public"."classes" TO "authenticated";
 GRANT ALL ON TABLE "public"."classes" TO "service_role";
 GRANT ALL ON TABLE "public"."classes" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."classes" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."compiled_results" TO "anon";
 GRANT ALL ON TABLE "public"."compiled_results" TO "authenticated";
 GRANT ALL ON TABLE "public"."compiled_results" TO "service_role";
+GRANT SELECT ON TABLE "public"."compiled_results" TO "backup_user";
 
 
 
@@ -14551,6 +14335,7 @@ GRANT ALL ON TABLE "public"."fee_categories" TO PUBLIC;
 GRANT ALL ON TABLE "public"."fee_categories" TO "anon";
 GRANT ALL ON TABLE "public"."fee_categories" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_categories" TO "service_role";
+GRANT SELECT ON TABLE "public"."fee_categories" TO "backup_user";
 
 
 
@@ -14558,18 +14343,21 @@ GRANT ALL ON TABLE "public"."fee_structure_items" TO "anon";
 GRANT ALL ON TABLE "public"."fee_structure_items" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_structure_items" TO "service_role";
 GRANT ALL ON TABLE "public"."fee_structure_items" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."fee_structure_items" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."fee_structures" TO "anon";
 GRANT ALL ON TABLE "public"."fee_structures" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_structures" TO "service_role";
+GRANT SELECT ON TABLE "public"."fee_structures" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."fee_student_assignments" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_student_assignments" TO "anon";
 GRANT ALL ON TABLE "public"."fee_student_assignments" TO "service_role";
+GRANT SELECT ON TABLE "public"."fee_student_assignments" TO "backup_user";
 
 
 
@@ -14577,6 +14365,7 @@ GRANT ALL ON TABLE "public"."sections" TO "anon";
 GRANT ALL ON TABLE "public"."sections" TO "authenticated";
 GRANT ALL ON TABLE "public"."sections" TO "service_role";
 GRANT ALL ON TABLE "public"."sections" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."sections" TO "backup_user";
 
 
 
@@ -14584,12 +14373,14 @@ GRANT ALL ON TABLE "public"."students" TO "anon";
 GRANT ALL ON TABLE "public"."students" TO "authenticated";
 GRANT ALL ON TABLE "public"."students" TO "service_role";
 GRANT ALL ON TABLE "public"."students" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."students" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."current_fee_assignments" TO "authenticated";
 GRANT ALL ON TABLE "public"."current_fee_assignments" TO "anon";
 GRANT ALL ON TABLE "public"."current_fee_assignments" TO "service_role";
+GRANT SELECT ON TABLE "public"."current_fee_assignments" TO "backup_user";
 
 
 
@@ -14597,6 +14388,7 @@ GRANT ALL ON TABLE "public"."salary_categories" TO "anon";
 GRANT ALL ON TABLE "public"."salary_categories" TO "authenticated";
 GRANT ALL ON TABLE "public"."salary_categories" TO "service_role";
 GRANT ALL ON TABLE "public"."salary_categories" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."salary_categories" TO "backup_user";
 
 
 
@@ -14604,35 +14396,41 @@ GRANT ALL ON TABLE "public"."staff_salaries" TO "anon";
 GRANT ALL ON TABLE "public"."staff_salaries" TO "authenticated";
 GRANT ALL ON TABLE "public"."staff_salaries" TO "service_role";
 GRANT ALL ON TABLE "public"."staff_salaries" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."staff_salaries" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."current_staff_salaries" TO "authenticated";
 GRANT ALL ON TABLE "public"."current_staff_salaries" TO "anon";
 GRANT ALL ON TABLE "public"."current_staff_salaries" TO "service_role";
+GRANT SELECT ON TABLE "public"."current_staff_salaries" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."download_items" TO "authenticated";
 GRANT SELECT ON TABLE "public"."download_items" TO "anon";
+GRANT SELECT ON TABLE "public"."download_items" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."exam_settings_new" TO "anon";
 GRANT ALL ON TABLE "public"."exam_settings_new" TO "authenticated";
 GRANT ALL ON TABLE "public"."exam_settings_new" TO "service_role";
+GRANT SELECT ON TABLE "public"."exam_settings_new" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."exam_subjects" TO "anon";
 GRANT ALL ON TABLE "public"."exam_subjects" TO "authenticated";
 GRANT ALL ON TABLE "public"."exam_subjects" TO "service_role";
+GRANT SELECT ON TABLE "public"."exam_subjects" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."exam_terms" TO "anon";
 GRANT ALL ON TABLE "public"."exam_terms" TO "authenticated";
 GRANT ALL ON TABLE "public"."exam_terms" TO "service_role";
+GRANT SELECT ON TABLE "public"."exam_terms" TO "backup_user";
 
 
 
@@ -14640,18 +14438,21 @@ GRANT ALL ON TABLE "public"."expense_heads" TO "anon";
 GRANT ALL ON TABLE "public"."expense_heads" TO "authenticated";
 GRANT ALL ON TABLE "public"."expense_heads" TO "service_role";
 GRANT ALL ON TABLE "public"."expense_heads" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."expense_heads" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."fee_assignment_history" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_assignment_history" TO "anon";
 GRANT ALL ON TABLE "public"."fee_assignment_history" TO "service_role";
+GRANT SELECT ON TABLE "public"."fee_assignment_history" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."fee_assignment_summary" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_assignment_summary" TO "anon";
 GRANT ALL ON TABLE "public"."fee_assignment_summary" TO "service_role";
+GRANT SELECT ON TABLE "public"."fee_assignment_summary" TO "backup_user";
 
 
 
@@ -14659,11 +14460,13 @@ GRANT ALL ON TABLE "public"."fee_discounts" TO "anon";
 GRANT ALL ON TABLE "public"."fee_discounts" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_discounts" TO "service_role";
 GRANT ALL ON TABLE "public"."fee_discounts" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."fee_discounts" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."fee_invoice_items" TO "anon";
 GRANT ALL ON TABLE "public"."fee_invoice_items" TO "authenticated";
+GRANT SELECT ON TABLE "public"."fee_invoice_items" TO "backup_user";
 
 
 
@@ -14671,12 +14474,14 @@ GRANT ALL ON TABLE "public"."fee_invoices" TO "anon";
 GRANT ALL ON TABLE "public"."fee_invoices" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_invoices" TO "service_role";
 GRANT ALL ON TABLE "public"."fee_invoices" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."fee_invoices" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."fee_payments" TO "anon";
 GRANT ALL ON TABLE "public"."fee_payments" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_payments" TO "service_role";
+GRANT SELECT ON TABLE "public"."fee_payments" TO "backup_user";
 
 
 
@@ -14684,6 +14489,7 @@ GRANT ALL ON TABLE "public"."fee_structure_versions" TO "anon";
 GRANT ALL ON TABLE "public"."fee_structure_versions" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_structure_versions" TO "service_role";
 GRANT ALL ON TABLE "public"."fee_structure_versions" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."fee_structure_versions" TO "backup_user";
 
 
 
@@ -14691,11 +14497,13 @@ GRANT ALL ON TABLE "public"."fee_transactions" TO "anon";
 GRANT ALL ON TABLE "public"."fee_transactions" TO "authenticated";
 GRANT ALL ON TABLE "public"."fee_transactions" TO "service_role";
 GRANT ALL ON TABLE "public"."fee_transactions" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."fee_transactions" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."finance_heads" TO "anon";
 GRANT ALL ON TABLE "public"."finance_heads" TO "authenticated";
+GRANT SELECT ON TABLE "public"."finance_heads" TO "backup_user";
 
 
 
@@ -14703,18 +14511,21 @@ GRANT ALL ON TABLE "public"."finance_transactions" TO "anon";
 GRANT ALL ON TABLE "public"."finance_transactions" TO "authenticated";
 GRANT ALL ON TABLE "public"."finance_transactions" TO "service_role";
 GRANT ALL ON TABLE "public"."finance_transactions" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."finance_transactions" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."financial_accounts" TO "anon";
 GRANT ALL ON TABLE "public"."financial_accounts" TO "authenticated";
 GRANT ALL ON TABLE "public"."financial_accounts" TO "service_role";
+GRANT SELECT ON TABLE "public"."financial_accounts" TO "backup_user";
 
 
 
 GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."financial_years" TO "service_role";
 GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."financial_years" TO "anon";
 GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."financial_years" TO "authenticated";
+GRANT SELECT ON TABLE "public"."financial_years" TO "backup_user";
 
 
 
@@ -14722,23 +14533,27 @@ GRANT ALL ON TABLE "public"."fine_rules" TO "anon";
 GRANT ALL ON TABLE "public"."fine_rules" TO "authenticated";
 GRANT ALL ON TABLE "public"."fine_rules" TO "service_role";
 GRANT ALL ON TABLE "public"."fine_rules" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."fine_rules" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."gallery_images" TO "authenticated";
 GRANT SELECT ON TABLE "public"."gallery_images" TO "anon";
+GRANT SELECT ON TABLE "public"."gallery_images" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."grading_rules" TO "anon";
 GRANT ALL ON TABLE "public"."grading_rules" TO "authenticated";
 GRANT ALL ON TABLE "public"."grading_rules" TO "service_role";
+GRANT SELECT ON TABLE "public"."grading_rules" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."grading_system" TO "anon";
 GRANT ALL ON TABLE "public"."grading_system" TO "authenticated";
 GRANT ALL ON TABLE "public"."grading_system" TO "service_role";
+GRANT SELECT ON TABLE "public"."grading_system" TO "backup_user";
 
 
 
@@ -14746,66 +14561,77 @@ GRANT ALL ON TABLE "public"."income_heads" TO "anon";
 GRANT ALL ON TABLE "public"."income_heads" TO "authenticated";
 GRANT ALL ON TABLE "public"."income_heads" TO "service_role";
 GRANT ALL ON TABLE "public"."income_heads" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."income_heads" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."inventory_categories" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_categories" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_categories" TO "service_role";
+GRANT SELECT ON TABLE "public"."inventory_categories" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."inventory_issuance_items" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_issuance_items" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_issuance_items" TO "service_role";
+GRANT SELECT ON TABLE "public"."inventory_issuance_items" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."inventory_issuances" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_issuances" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_issuances" TO "service_role";
+GRANT SELECT ON TABLE "public"."inventory_issuances" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."inventory_items" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_items" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_items" TO "service_role";
+GRANT SELECT ON TABLE "public"."inventory_items" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."inventory_purchase_items" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_purchase_items" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_purchase_items" TO "service_role";
+GRANT SELECT ON TABLE "public"."inventory_purchase_items" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."inventory_purchases" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_purchases" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_purchases" TO "service_role";
+GRANT SELECT ON TABLE "public"."inventory_purchases" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."inventory_sale_items" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_sale_items" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_sale_items" TO "service_role";
+GRANT SELECT ON TABLE "public"."inventory_sale_items" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."inventory_sales" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_sales" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_sales" TO "service_role";
+GRANT SELECT ON TABLE "public"."inventory_sales" TO "backup_user";
 
 
 
 GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."inventory_stock_movements" TO "service_role";
 GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."inventory_stock_movements" TO "anon";
 GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."inventory_stock_movements" TO "authenticated";
+GRANT SELECT ON TABLE "public"."inventory_stock_movements" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."inventory_suppliers" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_suppliers" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_suppliers" TO "service_role";
+GRANT SELECT ON TABLE "public"."inventory_suppliers" TO "backup_user";
 
 
 
@@ -14813,28 +14639,33 @@ GRANT ALL ON TABLE "public"."inventory_transactions" TO "anon";
 GRANT ALL ON TABLE "public"."inventory_transactions" TO "authenticated";
 GRANT ALL ON TABLE "public"."inventory_transactions" TO "service_role";
 GRANT ALL ON TABLE "public"."inventory_transactions" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."inventory_transactions" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."journal_entries" TO "anon";
 GRANT ALL ON TABLE "public"."journal_entries" TO "authenticated";
 GRANT ALL ON TABLE "public"."journal_entries" TO "service_role";
+GRANT SELECT ON TABLE "public"."journal_entries" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."landing_committee" TO "authenticated";
 GRANT SELECT ON TABLE "public"."landing_committee" TO "anon";
+GRANT SELECT ON TABLE "public"."landing_committee" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."landing_settings" TO "authenticated";
 GRANT ALL ON TABLE "public"."landing_settings" TO "anon";
+GRANT SELECT ON TABLE "public"."landing_settings" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."leave_balances" TO "anon";
 GRANT ALL ON TABLE "public"."leave_balances" TO "authenticated";
 GRANT ALL ON TABLE "public"."leave_balances" TO "service_role";
+GRANT SELECT ON TABLE "public"."leave_balances" TO "backup_user";
 
 
 
@@ -14842,6 +14673,7 @@ GRANT ALL ON TABLE "public"."leave_categories" TO "anon";
 GRANT ALL ON TABLE "public"."leave_categories" TO "authenticated";
 GRANT ALL ON TABLE "public"."leave_categories" TO "service_role";
 GRANT ALL ON TABLE "public"."leave_categories" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."leave_categories" TO "backup_user";
 
 
 
@@ -14849,24 +14681,28 @@ GRANT ALL ON TABLE "public"."leaves" TO "anon";
 GRANT ALL ON TABLE "public"."leaves" TO "authenticated";
 GRANT ALL ON TABLE "public"."leaves" TO "service_role";
 GRANT ALL ON TABLE "public"."leaves" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."leaves" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."migration_log" TO "anon";
 GRANT ALL ON TABLE "public"."migration_log" TO "authenticated";
 GRANT ALL ON TABLE "public"."migration_log" TO "service_role";
+GRANT SELECT ON TABLE "public"."migration_log" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."notices" TO "anon";
 GRANT ALL ON TABLE "public"."notices" TO "authenticated";
 GRANT ALL ON TABLE "public"."notices" TO "service_role";
+GRANT SELECT ON TABLE "public"."notices" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."notification_history" TO "anon";
 GRANT ALL ON TABLE "public"."notification_history" TO "authenticated";
 GRANT ALL ON TABLE "public"."notification_history" TO "service_role";
+GRANT SELECT ON TABLE "public"."notification_history" TO "backup_user";
 
 
 
@@ -14874,6 +14710,7 @@ GRANT ALL ON TABLE "public"."notification_settings" TO "anon";
 GRANT ALL ON TABLE "public"."notification_settings" TO "authenticated";
 GRANT ALL ON TABLE "public"."notification_settings" TO "service_role";
 GRANT ALL ON TABLE "public"."notification_settings" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."notification_settings" TO "backup_user";
 
 
 
@@ -14881,6 +14718,7 @@ GRANT ALL ON TABLE "public"."notifications" TO "anon";
 GRANT ALL ON TABLE "public"."notifications" TO "authenticated";
 GRANT ALL ON TABLE "public"."notifications" TO "service_role";
 GRANT ALL ON TABLE "public"."notifications" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."notifications" TO "backup_user";
 
 
 
@@ -14888,27 +14726,32 @@ GRANT ALL ON TABLE "public"."organizations" TO "anon";
 GRANT ALL ON TABLE "public"."organizations" TO "authenticated";
 GRANT ALL ON TABLE "public"."organizations" TO "service_role";
 GRANT ALL ON TABLE "public"."organizations" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."organizations" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."payment_allocations" TO "anon";
 GRANT ALL ON TABLE "public"."payment_allocations" TO "authenticated";
 GRANT ALL ON TABLE "public"."payment_allocations" TO "service_role";
+GRANT SELECT ON TABLE "public"."payment_allocations" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."payment_refunds" TO "anon";
 GRANT ALL ON TABLE "public"."payment_refunds" TO "authenticated";
+GRANT SELECT ON TABLE "public"."payment_refunds" TO "backup_user";
 
 
 
 GRANT INSERT ON TABLE "public"."pending_admissions" TO "anon";
 GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."pending_admissions" TO "authenticated";
+GRANT SELECT ON TABLE "public"."pending_admissions" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."pending_auth_creation" TO "service_role";
 GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE "public"."pending_auth_creation" TO "authenticated";
+GRANT SELECT ON TABLE "public"."pending_auth_creation" TO "backup_user";
 
 
 
@@ -14916,6 +14759,7 @@ GRANT ALL ON TABLE "public"."products" TO "anon";
 GRANT ALL ON TABLE "public"."products" TO "authenticated";
 GRANT ALL ON TABLE "public"."products" TO "service_role";
 GRANT ALL ON TABLE "public"."products" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."products" TO "backup_user";
 
 
 
@@ -14923,6 +14767,7 @@ GRANT ALL ON TABLE "public"."profiles" TO "anon";
 GRANT ALL ON TABLE "public"."profiles" TO "authenticated";
 GRANT ALL ON TABLE "public"."profiles" TO "service_role";
 GRANT ALL ON TABLE "public"."profiles" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."profiles" TO "backup_user";
 
 
 
@@ -14930,24 +14775,28 @@ GRANT ALL ON TABLE "public"."questions" TO "anon";
 GRANT ALL ON TABLE "public"."questions" TO "authenticated";
 GRANT ALL ON TABLE "public"."questions" TO "service_role";
 GRANT ALL ON TABLE "public"."questions" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."questions" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."result_publish_log" TO "anon";
 GRANT ALL ON TABLE "public"."result_publish_log" TO "authenticated";
 GRANT ALL ON TABLE "public"."result_publish_log" TO "service_role";
+GRANT SELECT ON TABLE "public"."result_publish_log" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."role_menu_permissions" TO "authenticated";
 GRANT ALL ON TABLE "public"."role_menu_permissions" TO "anon";
 GRANT ALL ON TABLE "public"."role_menu_permissions" TO "service_role";
+GRANT SELECT ON TABLE "public"."role_menu_permissions" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."roles" TO "anon";
 GRANT ALL ON TABLE "public"."roles" TO "authenticated";
 GRANT ALL ON TABLE "public"."roles" TO "service_role";
+GRANT SELECT ON TABLE "public"."roles" TO "backup_user";
 
 
 
@@ -14955,6 +14804,7 @@ GRANT ALL ON TABLE "public"."salary_advances" TO "anon";
 GRANT ALL ON TABLE "public"."salary_advances" TO "authenticated";
 GRANT ALL ON TABLE "public"."salary_advances" TO "service_role";
 GRANT ALL ON TABLE "public"."salary_advances" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."salary_advances" TO "backup_user";
 
 
 
@@ -14962,6 +14812,7 @@ GRANT ALL ON TABLE "public"."salary_balances" TO "anon";
 GRANT ALL ON TABLE "public"."salary_balances" TO "authenticated";
 GRANT ALL ON TABLE "public"."salary_balances" TO "service_role";
 GRANT ALL ON TABLE "public"."salary_balances" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."salary_balances" TO "backup_user";
 
 
 
@@ -14969,6 +14820,7 @@ GRANT ALL ON TABLE "public"."salary_increments" TO "anon";
 GRANT ALL ON TABLE "public"."salary_increments" TO "authenticated";
 GRANT ALL ON TABLE "public"."salary_increments" TO "service_role";
 GRANT ALL ON TABLE "public"."salary_increments" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."salary_increments" TO "backup_user";
 
 
 
@@ -14976,6 +14828,7 @@ GRANT ALL ON TABLE "public"."salary_notifications" TO "anon";
 GRANT ALL ON TABLE "public"."salary_notifications" TO "authenticated";
 GRANT ALL ON TABLE "public"."salary_notifications" TO "service_role";
 GRANT ALL ON TABLE "public"."salary_notifications" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."salary_notifications" TO "backup_user";
 
 
 
@@ -14983,6 +14836,7 @@ GRANT ALL ON TABLE "public"."salary_payments" TO "anon";
 GRANT ALL ON TABLE "public"."salary_payments" TO "authenticated";
 GRANT ALL ON TABLE "public"."salary_payments" TO "service_role";
 GRANT ALL ON TABLE "public"."salary_payments" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."salary_payments" TO "backup_user";
 
 
 
@@ -14990,40 +14844,47 @@ GRANT ALL ON TABLE "public"."salary_promotions" TO "anon";
 GRANT ALL ON TABLE "public"."salary_promotions" TO "authenticated";
 GRANT ALL ON TABLE "public"."salary_promotions" TO "service_role";
 GRANT ALL ON TABLE "public"."salary_promotions" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."salary_promotions" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."salary_version_history" TO "anon";
 GRANT ALL ON TABLE "public"."salary_version_history" TO "authenticated";
 GRANT ALL ON TABLE "public"."salary_version_history" TO "service_role";
+GRANT SELECT ON TABLE "public"."salary_version_history" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."scholarship_applications" TO "anon";
 GRANT ALL ON TABLE "public"."scholarship_applications" TO "authenticated";
+GRANT SELECT ON TABLE "public"."scholarship_applications" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."school_features" TO "authenticated";
 GRANT SELECT ON TABLE "public"."school_features" TO "anon";
+GRANT SELECT ON TABLE "public"."school_features" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."school_settings" TO "anon";
 GRANT ALL ON TABLE "public"."school_settings" TO "authenticated";
 GRANT ALL ON TABLE "public"."school_settings" TO "service_role";
+GRANT SELECT ON TABLE "public"."school_settings" TO "backup_user";
 
 
 
 GRANT ALL ON SEQUENCE "public"."school_settings_id_seq" TO "anon";
 GRANT ALL ON SEQUENCE "public"."school_settings_id_seq" TO "authenticated";
 GRANT ALL ON SEQUENCE "public"."school_settings_id_seq" TO "service_role";
+GRANT SELECT ON SEQUENCE "public"."school_settings_id_seq" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."sibling_groups" TO "anon";
 GRANT ALL ON TABLE "public"."sibling_groups" TO "authenticated";
 GRANT ALL ON TABLE "public"."sibling_groups" TO "service_role";
+GRANT SELECT ON TABLE "public"."sibling_groups" TO "backup_user";
 
 
 
@@ -15031,6 +14892,7 @@ GRANT ALL ON TABLE "public"."staff_attendance" TO "anon";
 GRANT ALL ON TABLE "public"."staff_attendance" TO "authenticated";
 GRANT ALL ON TABLE "public"."staff_attendance" TO "service_role";
 GRANT ALL ON TABLE "public"."staff_attendance" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."staff_attendance" TO "backup_user";
 
 
 
@@ -15038,48 +14900,60 @@ GRANT ALL ON TABLE "public"."student_attendance" TO "anon";
 GRANT ALL ON TABLE "public"."student_attendance" TO "authenticated";
 GRANT ALL ON TABLE "public"."student_attendance" TO "service_role";
 GRANT ALL ON TABLE "public"."student_attendance" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."student_attendance" TO "backup_user";
+
+
+
+GRANT SELECT ON TABLE "public"."student_enrollments" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."student_fee_advance" TO "anon";
 GRANT ALL ON TABLE "public"."student_fee_advance" TO "authenticated";
 GRANT ALL ON TABLE "public"."student_fee_advance" TO "service_role";
+GRANT SELECT ON TABLE "public"."student_fee_advance" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."student_fee_dues" TO "anon";
 GRANT ALL ON TABLE "public"."student_fee_dues" TO "authenticated";
 GRANT SELECT ON TABLE "public"."student_fee_dues" TO "service_role";
+GRANT SELECT ON TABLE "public"."student_fee_dues" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."student_leave_attachments" TO "anon";
 GRANT ALL ON TABLE "public"."student_leave_attachments" TO "authenticated";
 GRANT ALL ON TABLE "public"."student_leave_attachments" TO "service_role";
+GRANT SELECT ON TABLE "public"."student_leave_attachments" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."student_leaves" TO "anon";
 GRANT ALL ON TABLE "public"."student_leaves" TO "authenticated";
 GRANT ALL ON TABLE "public"."student_leaves" TO "service_role";
+GRANT SELECT ON TABLE "public"."student_leaves" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."student_marks_new" TO "anon";
 GRANT ALL ON TABLE "public"."student_marks_new" TO "authenticated";
 GRANT ALL ON TABLE "public"."student_marks_new" TO "service_role";
+GRANT SELECT ON TABLE "public"."student_marks_new" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."student_overview" TO "authenticated";
 GRANT ALL ON TABLE "public"."student_overview" TO "anon";
 GRANT ALL ON TABLE "public"."student_overview" TO "service_role";
+GRANT SELECT ON TABLE "public"."student_overview" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."student_siblings" TO "anon";
 GRANT ALL ON TABLE "public"."student_siblings" TO "authenticated";
 GRANT ALL ON TABLE "public"."student_siblings" TO "service_role";
+GRANT SELECT ON TABLE "public"."student_siblings" TO "backup_user";
 
 
 
@@ -15087,120 +14961,109 @@ GRANT ALL ON TABLE "public"."subjects" TO "anon";
 GRANT ALL ON TABLE "public"."subjects" TO "authenticated";
 GRANT ALL ON TABLE "public"."subjects" TO "service_role";
 GRANT ALL ON TABLE "public"."subjects" TO PUBLIC;
+GRANT SELECT ON TABLE "public"."subjects" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."teacher_profiles" TO "anon";
 GRANT ALL ON TABLE "public"."teacher_profiles" TO "authenticated";
 GRANT ALL ON TABLE "public"."teacher_profiles" TO "service_role";
+GRANT SELECT ON TABLE "public"."teacher_profiles" TO "backup_user";
 
 
 
 GRANT ALL ON SEQUENCE "public"."teacher_profiles_id_seq" TO "anon";
 GRANT ALL ON SEQUENCE "public"."teacher_profiles_id_seq" TO "authenticated";
 GRANT ALL ON SEQUENCE "public"."teacher_profiles_id_seq" TO "service_role";
+GRANT SELECT ON SEQUENCE "public"."teacher_profiles_id_seq" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_due_summary" TO "anon";
 GRANT SELECT ON TABLE "public"."v_due_summary" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_due_summary" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_due_summary" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_fee_dashboard" TO "anon";
 GRANT SELECT ON TABLE "public"."v_fee_dashboard" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_fee_dashboard" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_fee_dashboard" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_fee_dashboard_stats" TO "anon";
 GRANT SELECT ON TABLE "public"."v_fee_dashboard_stats" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_fee_dashboard_stats" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_fee_dashboard_stats" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_invoice_dashboard" TO "anon";
 GRANT SELECT ON TABLE "public"."v_invoice_dashboard" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_invoice_dashboard" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_invoice_dashboard" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_monthly_invoice" TO "anon";
 GRANT SELECT ON TABLE "public"."v_monthly_invoice" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_monthly_invoice" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_monthly_invoice" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_payment_allocation_details" TO "anon";
 GRANT SELECT ON TABLE "public"."v_payment_allocation_details" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_payment_allocation_details" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_payment_allocation_details" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_payment_receipt" TO "anon";
 GRANT SELECT ON TABLE "public"."v_payment_receipt" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_payment_receipt" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_payment_receipt" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_staff_salaries" TO "anon";
 GRANT SELECT ON TABLE "public"."v_staff_salaries" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_staff_salaries" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_staff_salaries" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_student_advance_balance" TO "anon";
 GRANT SELECT ON TABLE "public"."v_student_advance_balance" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_student_advance_balance" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_student_advance_balance" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_student_due_summary" TO "anon";
 GRANT SELECT ON TABLE "public"."v_student_due_summary" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_student_due_summary" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_student_due_summary" TO "backup_user";
 
 
 
 GRANT SELECT ON TABLE "public"."v_student_due_with_carry_forward" TO "anon";
 GRANT SELECT ON TABLE "public"."v_student_due_with_carry_forward" TO "authenticated";
 GRANT SELECT ON TABLE "public"."v_student_due_with_carry_forward" TO "service_role";
+GRANT SELECT ON TABLE "public"."v_student_due_with_carry_forward" TO "backup_user";
 
 
 
 GRANT ALL ON TABLE "public"."vouchers" TO "anon";
 GRANT ALL ON TABLE "public"."vouchers" TO "authenticated";
 GRANT ALL ON TABLE "public"."vouchers" TO "service_role";
+GRANT SELECT ON TABLE "public"."vouchers" TO "backup_user";
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+GRANT SELECT ON TABLE "public"."year_rollover_log" TO "backup_user";
 
 
 

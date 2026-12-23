@@ -141,10 +141,11 @@ function validatePhoto(file: File): { valid: boolean; error?: string } {
 // ═══════════════════════════════════════════════════════════════════════
 export async function submitPublicAdmission(
   rawFormData: unknown,
-  photoFile?: File | null
+  photoInput?: File | string | null
 ): Promise<AdmissionActionResult> {
   try {
     const supabase = await createClient();
+    const photoFile: File | null = typeof photoInput === "string" ? null : (photoInput ?? null);
 
     // ─── Step 1: Validate input ───
     const parsed = admissionSchema.safeParse(rawFormData);
@@ -196,7 +197,9 @@ export async function submitPublicAdmission(
 
     // ─── Step 4: Upload photo ───
     let photoUrl: string | null = null;
-    if (photoFile && photoFile.size > 0) {
+    if (typeof photoInput === "string" && photoInput) {
+      photoUrl = photoInput;
+    } else if (photoFile && photoFile.size > 0) {
       const validation = validatePhoto(photoFile);
       if (!validation.valid) {
         return { success: false, error: validation.error || "Invalid photo" };

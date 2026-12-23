@@ -88,10 +88,10 @@ import {
   getStudentById,
   updateStudent,
   deleteStudent,
-  uploadStudentPhoto,
   Student,
   getClasses,
 } from "@/lib/api/students.service";
+import { PhotoUpload } from "@/components/PhotoUpload";
 import { createClient } from "@/lib/supabase/client";
 
 // ============================================================
@@ -171,13 +171,11 @@ export default function StudentViewEditPage() {
   const [saving, setSaving] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [activeTab, setActiveTab] = useState("profile");
-  const [photoFile, setPhotoFile] = useState<File | null>(null);
-  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [photoDialogOpen, setPhotoDialogOpen] = useState(false);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [showUnsavedWarning, setShowUnsavedWarning] = useState(false);
-  const [isUploading, setIsUploading] = useState(false);
+  
   const [formReady, setFormReady] = useState(false);
   const [classesList, setClassesList] = useState<any[]>([]);
   const [sectionsList, setSectionsList] = useState<any[]>([]);
@@ -455,35 +453,16 @@ export default function StudentViewEditPage() {
   // ============================================================
   // PHOTO HANDLERS
   // ============================================================
-  const handlePhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    setPhotoFile(file);
-    setPhotoPreview(URL.createObjectURL(file));
-    setPhotoDialogOpen(true);
-  };
-
-  const uploadPhoto = async () => {
-    if (!photoFile || !student) return;
-
-    setIsUploading(true);
-    try {
-      const result = await uploadStudentPhoto(student.id, photoFile);
-      if (result.success && result.url) {
-        setStudent({ ...student, student_photo_url: result.url });
-        addToast({ type: "success", title: "Photo updated successfully" });
-        setPhotoDialogOpen(false);
-        setPhotoFile(null);
-        setPhotoPreview(null);
-      } else {
-        addToast({ type: "error", title: result.error || "Upload failed" });
-      }
-    } catch (error) {
-      addToast({ type: "error", title: "Upload failed" });
-    } finally {
-      setIsUploading(false);
+  const handlePhotoUploaded = async (photoUrl: string) => {
+    if (!student) return;
+    setStudent({ ...student, student_photo_url: photoUrl });
+    const result = await updateStudent(student.id, { student_photo_url: photoUrl });
+    if (result.success) {
+      addToast({ type: "success", title: "Photo updated successfully" });
+    } else {
+      addToast({ type: "error", title: result.error || "Photo update failed" });
     }
+    setPhotoDialogOpen(false);
   };
 
   // ============================================================
@@ -911,18 +890,11 @@ export default function StudentViewEditPage() {
                       size="icon"
                       variant="secondary"
                       className="absolute bottom-0 right-0 rounded-full h-8 w-8 bg-indigo-600 hover:bg-indigo-700 text-white"
-                      onClick={() => document.getElementById("photo-upload")?.click()}
+                      onClick={() => setPhotoDialogOpen(true)}
                     >
                       <Camera className="h-4 w-4" />
                     </Button>
                   )}
-                  <input
-                    id="photo-upload"
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={handlePhotoSelect}
-                  />
                 </div>
 
                 <div>
@@ -1201,7 +1173,7 @@ export default function StudentViewEditPage() {
                         <Button
                           variant="outline"
                           size="sm"
-                          onClick={() => document.getElementById("photo-upload")?.click()}
+onClick={() => setPhotoDialogOpen(true)}
                           className="border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300"
                         >
                           <Upload className="h-4 w-4 mr-2" />
@@ -1224,41 +1196,15 @@ export default function StudentViewEditPage() {
             <DialogHeader>
               <DialogTitle className="text-gray-900 dark:text-white">Update Photo</DialogTitle>
             </DialogHeader>
-            <div className="space-y-4 py-4">
-              {photoPreview ? (
-                <div className="flex justify-center">
-                  <img
-                    src={photoPreview}
-                    alt="Preview"
-                    className="h-48 w-48 rounded-full object-cover"
-                  />
-                </div>
-              ) : (
-                <div className="text-center py-8 border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg">
-                  <Camera className="h-12 w-12 mx-auto text-gray-400" />
-                  <p className="text-sm text-gray-500 dark:text-gray-400 mt-2">
-                    Select a photo to upload
-                  </p>
-                </div>
-              )}
-              <Input
-                type="file"
-                accept="image/*"
-                onChange={handlePhotoSelect}
-                className="bg-white dark:bg-gray-700 text-gray-900 dark:text-white border-gray-300 dark:border-gray-600"
+            <div className="py-4">
+              <PhotoUpload
+                key={student.student_photo_url ?? "none"}
+                value={student.student_photo_url}
+                onChange={handlePhotoUploaded}
+                bucket="student-documents"
+                folder="students/"
+                maxSizeMB={2}
               />
-              <Button
-                onClick={uploadPhoto}
-                disabled={isUploading || !photoFile}
-                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white"
-              >
-                {isUploading ? (
-                  <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                ) : (
-                  <Upload className="h-4 w-4 mr-2" />
-                )}
-                Upload
-              </Button>
             </div>
           </DialogContent>
         </Dialog>

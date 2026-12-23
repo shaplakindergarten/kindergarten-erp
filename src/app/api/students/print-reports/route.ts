@@ -47,7 +47,23 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const { data, error } = await query.order('name', { ascending: true });
+    const { data, error } = await query;
+
+    // Client-side sort: Class → Section → class_roll (numeric)
+    const CLASS_ORDER = ['Play', 'Nursery', 'KG', '1 (One)', '2 (Two)', '3 (Three)', '4 (Four)', '5 (Five)']
+    ;(data || []).sort((a: any, b: any) => {
+      const classIdxA = CLASS_ORDER.indexOf(a.class?.name || '')
+      const classIdxB = CLASS_ORDER.indexOf(b.class?.name || '')
+      if (classIdxA !== classIdxB) return classIdxA - classIdxB
+
+      const sectionA = (a.section?.name || '').toUpperCase()
+      const sectionB = (b.section?.name || '').toUpperCase()
+      if (sectionA !== sectionB) return sectionA.localeCompare(sectionB)
+
+      const rollA = parseInt(a.class_roll || '0', 10) || 0
+      const rollB = parseInt(b.class_roll || '0', 10) || 0
+      return rollA - rollB
+    })
 
     if (error) {
       console.error('Error fetching students:', error);

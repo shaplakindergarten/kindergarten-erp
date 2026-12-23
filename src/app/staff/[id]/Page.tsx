@@ -39,6 +39,7 @@ import {
 } from "@/components/ui/dialog";
 import { ResponsiveLayout } from "@/components/layout/responsive-layout";
 import { getStaffById, updateStaffPhoto, getSalaryCategories } from "@/lib/api/staff";
+import { PhotoUpload } from "@/components/PhotoUpload";
 import { useToastStore } from "@/store/useStore";
 import { createClient } from "@/lib/supabase/client";
 
@@ -293,43 +294,20 @@ export default function StaffProfileByIdPage() {
     }
   }, [addToast, cleanupPhotoPreview]);
 
-  const handlePhotoUpload = useCallback(async () => {
-    if (!selectedPhoto || !staff) return;
-
-    setUploading(true);
-    try {
-      const fileExt = selectedPhoto.name.split(".").pop();
-      const fileName = `${staff.id}/photo_${Date.now()}.${fileExt}`;
-
-      const { error: uploadError } = await supabase.storage
-        .from("staff-documents")
-        .upload(fileName, selectedPhoto, { upsert: true });
-
-      if (uploadError) throw uploadError;
-
-      const { data: { publicUrl } } = supabase.storage
-        .from("staff-documents")
-        .getPublicUrl(fileName);
-
-      const result = await updateStaffPhoto(staff.id, publicUrl);
-
-      if (result.success) {
-        setStaff(prev => prev ? { ...prev, photo_url: publicUrl } : null);
-        addToast({ type: "success", title: "Success", message: "Photo updated successfully." });
-        setPhotoDialogOpen(false);
-        cleanupPhotoPreview();
-        setSelectedPhoto(null);
-        setPhotoPreview(null);
-      } else {
-        addToast({ type: "error", title: "Upload Failed", message: result.error || "Failed to update photo." });
-      }
-    } catch (err) {
-      console.error("Failed to upload photo:", err);
-      addToast({ type: "error", title: "Error", message: "An unexpected error occurred." });
-    } finally {
-      setUploading(false);
+  const handlePhotoUploaded = useCallback(async (url: string) => {
+    if (!staff) return;
+    const result = await updateStaffPhoto(staff.id, url);
+    if (result.success) {
+      setStaff(prev => prev ? { ...prev, photo_url: url } : null);
+      addToast({ type: "success", title: "Success", message: "Photo updated successfully." });
+      setPhotoDialogOpen(false);
+      cleanupPhotoPreview();
+      setSelectedPhoto(null);
+      setPhotoPreview(null);
+    } else {
+      addToast({ type: "error", title: "Upload Failed", message: result.error || "Failed to update photo." });
     }
-  }, [selectedPhoto, staff, addToast, cleanupPhotoPreview]);
+  }, [staff, addToast, cleanupPhotoPreview]);
 
   // ✅ Memoized values for performance
   const getInitials = useCallback((name: string) => {
@@ -769,46 +747,15 @@ export default function StaffProfileByIdPage() {
                   </DialogTrigger>
                   <DialogContent>
                     <DialogHeader><DialogTitle>Update Staff Photo</DialogTitle></DialogHeader>
-                    <div className="space-y-4">
-                      <div className="flex justify-center">
-                        {photoPreview ? (
-                          <div className="relative">
-                            <img src={photoPreview} alt="Preview" className="h-40 w-40 object-cover rounded-full" />
-                            <Button 
-                              variant="ghost" 
-                              size="icon" 
-                              className="absolute -top-2 -right-2 h-6 w-6 rounded-full bg-red-500 text-white hover:bg-red-600" 
-                              onClick={() => {
-                                cleanupPhotoPreview();
-                                setSelectedPhoto(null);
-                                setPhotoPreview(null);
-                              }}
-                            >
-                              <X className="h-3 w-3" />
-                            </Button>
-                          </div>
-                        ) : (
-                          <div className="h-40 w-40 rounded-full bg-gray-100 flex items-center justify-center">
-                            <Camera className="h-12 w-12 text-gray-400" />
-                          </div>
-                        )}
-                      </div>
-                      <div>
-                        <Label htmlFor="photo">Choose Photo</Label>
-                        <Input id="photo" type="file" accept="image/*" onChange={handlePhotoSelect} className="mt-1 rounded-xl" />
-                        <p className="text-xs text-text-muted mt-1">JPG, PNG, WEBP (max 2MB)</p>
-                      </div>
-                      <div className="flex justify-end gap-2">
-                        <Button variant="outline" onClick={() => {
-                          setPhotoDialogOpen(false);
-                          cleanupPhotoPreview();
-                          setSelectedPhoto(null);
-                          setPhotoPreview(null);
-                        }} className="rounded-xl">Cancel</Button>
-                        <Button onClick={handlePhotoUpload} disabled={!selectedPhoto || uploading} className="rounded-xl bg-gradient-to-r from-indigo-500 to-purple-600">
-                          {uploading ? "Uploading..." : "Upload Photo"}
-                        </Button>
-                      </div>
+                    <div className="py-4">
+                      <PhotoUpload
+                        key={staff.photo_url ?? "none"}
+                        value={staff.photo_url}
+                        onChange={handlePhotoUploaded}
+                        bucket="staff-documents"
+                        folder="staff/"
+                        maxSizeMB={2}
+                      />
                     </div>
                   </DialogContent>
                 </Dialog>

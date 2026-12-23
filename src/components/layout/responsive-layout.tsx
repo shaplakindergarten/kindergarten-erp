@@ -868,7 +868,7 @@ export function ResponsiveLayout({ children }: { children: React.ReactNode }) {
             <Link href="/dashboard" className="flex min-w-0 items-center gap-3">
               <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-white/25 bg-white/20 shadow-lg">
                 {schoolSettings.school_logo ? (
-                  <img src={schoolSettings.school_logo} alt="Logo" className="h-full w-full object-cover" />
+                  <img src={schoolSettings.school_logo} alt="Logo" className="h-full w-full object-contain bg-white p-0.5" width={48} height={48} />
                 ) : (
                   <GraduationCap className="h-6 w-6 text-white" />
                 )}
@@ -1091,7 +1091,7 @@ export function ResponsiveLayout({ children }: { children: React.ReactNode }) {
               <div className="flex h-16 items-center justify-between px-4 border-b border-slate-800 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   {schoolSettings.school_logo ? (
-                    <img src={schoolSettings.school_logo} alt="Logo" className="h-8 w-8 rounded-full object-cover" />
+                    <img src={schoolSettings.school_logo} alt="Logo" className="h-8 w-8 rounded-full object-contain bg-white p-0.5" width={32} height={32} />
                   ) : (
                     <GraduationCap className="h-8 w-8 text-white" />
                   )}

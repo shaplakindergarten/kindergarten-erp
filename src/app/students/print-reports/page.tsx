@@ -423,7 +423,7 @@ export default function PrintReportsPage() {
               <tbody>
                 ${studentsData.map((s, index) => `
                   <tr>
-                    <td>${index + 1}</td>
+                    <td>${s.class_roll || index + 1}</td>
                     <td class="photo-cell">
                       ${s.student_photo_url ? 
                         `<img src="${s.student_photo_url}" alt="Photo" />` :

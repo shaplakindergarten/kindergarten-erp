@@ -174,13 +174,40 @@ class StudentService {
       query = query.eq('status', status)
     }
 
-    query = query.order(sort_by, { ascending: sort_order === 'asc' })
-    query = query.range(offset, offset + limit - 1)
+    // Default sort: Class → Section → class_roll (numeric) — client-side
+    const isDefaultSort = !sort_by || sort_by === 'created_at' || sort_by === 'default'
 
-    const { data, error, count } = await query
+    if (!isDefaultSort) {
+      query = query.order(sort_by, { ascending: sort_order === 'asc' })
+      query = query.range(offset, offset + limit - 1)
+      const { data, error, count } = await query
 
-    if (error) {
-      console.error('Error fetching students:', error)
+      if (error) {
+        console.error('Error fetching students:', error)
+        return {
+          data: [],
+          total: 0,
+          page,
+          limit,
+          totalPages: 0,
+        }
+      }
+
+      return {
+        data: data || [],
+        total: count || 0,
+        page,
+        limit,
+        totalPages: Math.ceil((count || 0) / limit),
+      }
+    }
+
+    // Default sort: fetch all, sort client-side, then paginate
+    query = query.range(0, 999999)
+    const { data: allData, error: allError, count: allCount } = await query
+
+    if (allError) {
+      console.error('Error fetching students:', allError)
       return {
         data: [],
         total: 0,
@@ -190,12 +217,30 @@ class StudentService {
       }
     }
 
+    const CLASS_ORDER = ['Play', 'Nursery', 'KG', '1 (One)', '2 (Two)', '3 (Three)', '4 (Four)', '5 (Five)']
+    const sorted = (allData || []).sort((a: any, b: any) => {
+      const classIdxA = CLASS_ORDER.indexOf(a.class?.name || '')
+      const classIdxB = CLASS_ORDER.indexOf(b.class?.name || '')
+      if (classIdxA !== classIdxB) return classIdxA - classIdxB
+
+      const sectionA = (a.section?.name || '').toUpperCase()
+      const sectionB = (b.section?.name || '').toUpperCase()
+      if (sectionA !== sectionB) return sectionA.localeCompare(sectionB)
+
+      const rollA = parseInt(a.class_roll || '0', 10) || 0
+      const rollB = parseInt(b.class_roll || '0', 10) || 0
+      return rollA - rollB
+    })
+
+    const paginated = sorted.slice(offset, offset + limit)
+    const total = allCount || 0
+
     return {
-      data: data || [],
-      total: count || 0,
+      data: paginated,
+      total,
       page,
       limit,
-      totalPages: Math.ceil((count || 0) / limit),
+      totalPages: Math.ceil(total / limit),
     }
   }
 
@@ -705,7 +750,23 @@ class StudentService {
         )
       }
 
-      const { data, error } = await query.order('name', { ascending: true })
+      const { data, error } = await query
+
+      // Client-side sort: Class → Section → class_roll (numeric)
+      const CLASS_ORDER = ['Play', 'Nursery', 'KG', '1 (One)', '2 (Two)', '3 (Three)', '4 (Four)', '5 (Five)']
+      ;(data || []).sort((a: any, b: any) => {
+        const classIdxA = CLASS_ORDER.indexOf(a.class?.name || '')
+        const classIdxB = CLASS_ORDER.indexOf(b.class?.name || '')
+        if (classIdxA !== classIdxB) return classIdxA - classIdxB
+
+        const sectionA = (a.section?.name || '').toUpperCase()
+        const sectionB = (b.section?.name || '').toUpperCase()
+        if (sectionA !== sectionB) return sectionA.localeCompare(sectionB)
+
+        const rollA = parseInt(a.class_roll || '0', 10) || 0
+        const rollB = parseInt(b.class_roll || '0', 10) || 0
+        return rollA - rollB
+      })
 
       if (error) {
         console.error('❌ Error fetching students for print:', error)

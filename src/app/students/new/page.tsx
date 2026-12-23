@@ -9,7 +9,6 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import {
   ArrowLeft,
-  Upload,
   User,
   GraduationCap,
   Contact,
@@ -17,7 +16,6 @@ import {
   MapPin,
   CheckCircle,
   Loader2,
-  X,
   AlertCircle,
   Printer,
   Home,
@@ -50,10 +48,10 @@ import {
 } from "@/components/ui/dialog";
 import { ResponsiveLayout } from "@/components/layout/responsive-layout";
 import { submitAdmission } from "@/app/students/actions";
-import { studentService } from "@/lib/api/students.service";
 import { useToastStore } from "@/store/useStore";
 import { createClient } from "@/lib/supabase/client";
 import { getSchoolPrintHeader } from "@/components/print/SchoolPrintHeader";
+import { PhotoUpload } from "@/components/PhotoUpload";
 
 const bloodGroups = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"];
 const genders = ["Male", "Female", "Other"];
@@ -138,9 +136,7 @@ export default function NewAdmissionPage() {
   const [loadingClasses, setLoadingClasses] = useState(true);
   const [loadingFeeStructure, setLoadingFeeStructure] = useState(false); // ✅ নতুন স্টেট
   const [previewStudentId, setPreviewStudentId] = useState<string>("");
-  const [photoFile, setPhotoFile] = useState<File | null>(null);
-  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
-  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [photoUrl, setPhotoUrl] = useState<string | null>(null);
   const [showSuccessDialog, setShowSuccessDialog] = useState(false);
   const [admittedStudentId, setAdmittedStudentId] = useState<string>("");
   const [admittedStudentName, setAdmittedStudentName] = useState<string>("");
@@ -157,7 +153,6 @@ export default function NewAdmissionPage() {
     school_code: "416614",
     emis: "06406103018",
   });
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
 
   const addToast = useToastStore((state) => state.addToast);
@@ -383,45 +378,6 @@ export default function NewAdmissionPage() {
     }
   }, [selectedClassId, classes, setValue]);
 
-  const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    setPhotoError(null);
-    
-    if (file) {
-      const validTypes = ["image/jpeg", "image/png", "image/jpg"];
-      if (!validTypes.includes(file.type)) {
-        setPhotoError("Only JPG, PNG files are allowed");
-        setPhotoFile(null);
-        setPhotoPreview(null);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-        return;
-      }
-      
-      if (file.size > 2 * 1024 * 1024) {
-        setPhotoError("Photo size must be less than 2MB. Please compress the image.");
-        setPhotoFile(null);
-        setPhotoPreview(null);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-        return;
-      }
-      
-      setPhotoFile(file);
-      setPhotoPreview(URL.createObjectURL(file));
-      addToast({
-        type: "success",
-        title: "Photo Selected",
-        message: `${file.name} (${(file.size / 1024).toFixed(1)} KB)`,
-      });
-    }
-  };
-
-  const removePhoto = () => {
-    setPhotoFile(null);
-    setPhotoPreview(null);
-    setPhotoError(null);
-    if (fileInputRef.current) fileInputRef.current.value = "";
-  };
-
   const resetForm = () => {
     reset({
       gender: "male",
@@ -456,10 +412,7 @@ export default function NewAdmissionPage() {
       blood_group: "",
       fee_structure_id: "",
     });
-    setPhotoFile(null);
-    setPhotoPreview(null);
-    setPhotoError(null);
-    if (fileInputRef.current) fileInputRef.current.value = "";
+    setPhotoUrl(null);
     setActiveSection(0);
     setPreviewStudentId("");
     setAdmissionData(null);
@@ -510,6 +463,7 @@ export default function NewAdmissionPage() {
       const payload = {
         ...data,
         fee_structure_id: selectedFeeStructureId,
+        student_photo_url: photoUrl,
       };
       
       const result = await submitAdmission(payload);
@@ -517,21 +471,6 @@ export default function NewAdmissionPage() {
       console.log("✅ Result:", result);
 
       if (result.success && result.studentId) {
-        if (photoFile) {
-          console.log("📸 Uploading photo directly to Supabase Storage...");
-          const photoResult = await studentService.uploadPhoto(result.studentIdUuid, photoFile);
-
-          if (!photoResult.success) {
-            console.error("❌ Photo upload failed:", photoResult.error);
-            addToast({
-              type: "warning",
-              title: "Admission Success, Photo Failed",
-              message: "Student admitted but photo could not be uploaded.",
-            });
-          } else {
-            console.log("✅ Photo uploaded successfully:", photoResult.url);
-          }
-        }
 
         // ✅ Show warning if fee assignment failed
         if (result.warning) {
@@ -618,7 +557,7 @@ export default function NewAdmissionPage() {
 
     const age = calculateAge(data.dob);
 
-    const header = getSchoolPrintHeader(schoolSettings, "Admission Form", true, photoPreview);
+    const header = getSchoolPrintHeader(schoolSettings, "Admission Form", true, photoUrl);
 
     return `
       <!DOCTYPE html>
@@ -1877,56 +1816,14 @@ export default function NewAdmissionPage() {
 
                 <div className="space-y-2">
                   <Label>Student Photo (JPG, PNG max 2MB)</Label>
-                  <div className={`border-2 border-dashed rounded-xl p-8 text-center hover:bg-accent/50 transition-colors cursor-pointer group ${
-                    photoError ? "border-red-500 bg-red-50" : "border-border"
-                  }`}>
-                    <input
-                      type="file"
-                      id="student_photo"
-                      ref={fileInputRef}
-                      className="hidden"
-                      accept="image/jpeg,image/png,image/jpg"
-                      onChange={handlePhotoChange}
-                    />
-                    <label htmlFor="student_photo" className="cursor-pointer block">
-                      <Upload className="h-10 w-10 mx-auto mb-3 text-muted-foreground group-hover:text-primary transition-colors" />
-                      <p className="text-sm font-medium">Click to upload student photo</p>
-                      <p className="text-xs text-muted-foreground mt-1">JPG, PNG (max 2MB)</p>
-                    </label>
-                  </div>
-                  
-                  {photoPreview && (
-                    <div className="mt-3 p-3 border rounded-lg bg-gray-50 flex items-center gap-4">
-                      <div className="relative">
-                        <img 
-                          src={photoPreview} 
-                          alt="Student Photo Preview" 
-                          className="h-16 w-16 object-cover rounded-full border-2 border-indigo-200"
-                        />
-                        <button
-                          type="button"
-                          onClick={removePhoto}
-                          className="absolute -top-1 -right-1 h-5 w-5 rounded-full bg-red-500 text-white flex items-center justify-center hover:bg-red-600"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </div>
-                      <div>
-                        <p className="text-sm font-medium text-gray-700">{photoFile?.name}</p>
-                        <p className="text-xs text-gray-500">{photoFile ? (photoFile.size / 1024).toFixed(1) : 0} KB</p>
-                      </div>
-                    </div>
-                  )}
-                  
-                  {photoError && (
-                    <div className="mt-2 p-3 border border-red-200 bg-red-50 rounded-lg flex items-start gap-2">
-                      <AlertCircle className="h-5 w-5 text-red-500 flex-shrink-0 mt-0.5" />
-                      <div>
-                        <p className="text-sm font-medium text-red-700">Photo Upload Error</p>
-                        <p className="text-xs text-red-600">{photoError}</p>
-                      </div>
-                    </div>
-                  )}
+                  <PhotoUpload
+                    key={photoUrl ?? "none"}
+                    value={photoUrl}
+                    onChange={setPhotoUrl}
+                    bucket="student-documents"
+                    folder="students/"
+                    maxSizeMB={2}
+                  />
                 </div>
               </CardContent>
             </Card>

@@ -8,7 +8,7 @@ import { useForm, Controller } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import {
-  ArrowLeft, Upload, User, GraduationCap, Contact, FileText, MapPin,
+  ArrowLeft, User, GraduationCap, Contact, FileText, MapPin,
   CheckCircle, Loader2, X, AlertCircle, Printer, Home, Send,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -20,6 +20,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { createClient } from "@/lib/supabase/client";
 import { submitPublicAdmission } from "./actions";
 import { getSchoolPrintHeader } from "@/components/print/SchoolPrintHeader";
+import { PhotoUpload } from "@/components/PhotoUpload";
 
 // ═══════════════════════════════════════════════════════════════════════
 // HELPER: Normalize Bangla digits
@@ -97,9 +98,7 @@ export default function PublicAdmissionPage() {
   const [villages, setVillages] = useState<AddressData[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingClasses, setLoadingClasses] = useState(true);
-  const [photoFile, setPhotoFile] = useState<File | null>(null);
-  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
-  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [photoUrl, setPhotoUrl] = useState<string | null>(null);
   const [showSuccessDialog, setShowSuccessDialog] = useState(false);
   const [admittedStudentName, setAdmittedStudentName] = useState<string>("");
   const [admittedReferenceNo, setAdmittedReferenceNo] = useState<string>("");
@@ -115,7 +114,6 @@ export default function PublicAdmissionPage() {
     school_email: "cma@gmail.com",
     school_logo: "",
   });
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
 
   const {
@@ -202,32 +200,7 @@ export default function PublicAdmissionPage() {
     }
   }, [selectedClassId, classes, setValue]);
 
-  const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    setPhotoError(null);
-    if (file) {
-      const validTypes = ["image/jpeg", "image/png", "image/jpg"];
-      if (!validTypes.includes(file.type)) {
-        setPhotoError("Only JPG, PNG files are allowed");
-        setPhotoFile(null); setPhotoPreview(null);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-        return;
-      }
-      if (file.size > 2 * 1024 * 1024) {
-        setPhotoError("Photo size must be less than 2MB");
-        setPhotoFile(null); setPhotoPreview(null);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-        return;
-      }
-      setPhotoFile(file);
-      setPhotoPreview(URL.createObjectURL(file));
-    }
-  };
-
-  const removePhoto = () => {
-    setPhotoFile(null); setPhotoPreview(null); setPhotoError(null);
-    if (fileInputRef.current) fileInputRef.current.value = "";
-  };
+  
 
   const resetForm = () => {
     reset({
@@ -240,8 +213,7 @@ export default function PublicAdmissionPage() {
       father_name: "", father_name_bn: "", mother_name: "", mother_name_bn: "",
       dob: "", blood_group: "",
     });
-    setPhotoFile(null); setPhotoPreview(null); setPhotoError(null);
-    if (fileInputRef.current) fileInputRef.current.value = "";
+    setPhotoUrl(null);
     setAdmissionData(null); setSubmitError(null); setFieldErrors({});
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
@@ -257,7 +229,7 @@ export default function PublicAdmissionPage() {
       const cleanedData = Object.fromEntries(
         Object.entries(data).map(([k, v]) => [k, typeof v === "string" && v.trim() === "" ? undefined : v])
       );
-      const result = await submitPublicAdmission(cleanedData, photoFile);
+      const result = await submitPublicAdmission(cleanedData, photoUrl);
       if (result.success) {
         setAdmittedStudentName(data.name);
         setAdmittedReferenceNo(result.referenceNo);
@@ -309,7 +281,7 @@ export default function PublicAdmissionPage() {
     const className = classes.find((c) => c.id === data.class_id)?.name || "";
     const sectionName = sections.find((s) => s.id === data.section_id)?.name || "";
     const academicYearName = academicYears.find((ay) => ay.id === data.academic_year_id)?.name || "";
-    const header = getSchoolPrintHeader(schoolSettings, "Admission Form", true, photoPreview);
+    const header = getSchoolPrintHeader(schoolSettings, "Admission Form", true, photoUrl);
 
     return `
       <!DOCTYPE html>
@@ -823,38 +795,14 @@ export default function PublicAdmissionPage() {
               </div>
               <div className="space-y-2">
                 <Label className="text-xs sm:text-sm">শিক্ষার্থীর ছবি (JPG, PNG সর্বোচ্চ 2MB)</Label>
-                <div className={`border-2 border-dashed rounded-xl p-4 sm:p-8 text-center hover:bg-accent/50 transition-colors cursor-pointer group ${photoError ? "border-red-500 bg-red-50" : "border-border"}`}>
-                  <input type="file" id="student_photo" ref={fileInputRef} className="hidden"
-                    accept="image/jpeg,image/png,image/jpg" onChange={handlePhotoChange} />
-                  <label htmlFor="student_photo" className="cursor-pointer block">
-                    <Upload className="h-8 w-8 sm:h-10 sm:w-10 mx-auto mb-3 text-muted-foreground group-hover:text-primary transition-colors" />
-                    <p className="text-sm font-medium">ছবি আপলোড করতে ক্লিক করুন</p>
-                    <p className="text-xs text-muted-foreground mt-1">JPG, PNG (সর্বোচ্চ 2MB)</p>
-                  </label>
-                </div>
-                {photoPreview && (
-                  <div className="mt-3 p-3 border rounded-lg bg-gray-50 flex items-center gap-3 sm:gap-4">
-                    <div className="relative shrink-0">
-                      <img src={photoPreview} alt="Preview" className="h-14 w-14 sm:h-16 sm:w-16 object-cover rounded-full border-2 border-indigo-200" />
-                      <button type="button" onClick={removePhoto} className="absolute -top-1 -right-1 h-5 w-5 rounded-full bg-red-500 text-white flex items-center justify-center hover:bg-red-600">
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium text-gray-700 truncate">{photoFile?.name}</p>
-                      <p className="text-xs text-gray-500">{photoFile ? (photoFile.size / 1024).toFixed(1) : 0} KB</p>
-                    </div>
-                  </div>
-                )}
-                {photoError && (
-                  <div className="mt-2 p-3 border border-red-200 bg-red-50 rounded-lg flex items-start gap-2">
-                    <AlertCircle className="h-5 w-5 text-red-500 flex-shrink-0 mt-0.5" />
-                    <div>
-                      <p className="text-sm font-medium text-red-700">ছবি আপলোড সমস্যা</p>
-                      <p className="text-xs text-red-600">{photoError}</p>
-                    </div>
-                  </div>
-                )}
+                <PhotoUpload
+                  key={photoUrl ?? "none"}
+                  value={photoUrl}
+                  onChange={setPhotoUrl}
+                  bucket="admission-photos"
+                  folder="admissions/"
+                  maxSizeMB={2}
+                />
               </div>
             </CardContent>
           </Card>

@@ -4,11 +4,16 @@
 //
 // Purpose: Single source of truth for "which academic year are we in?"
 // The ERP needs TWO different year concepts:
-//   1. Operational Year  — the year whose classes/attendance/fees are running NOW
+//   1. Operational Year  — the year marked is_current=true (classes/attendance/fees running NOW)
 //   2. Admission Year    — the year whose admissions are OPEN (may be next year)
 //
 // Rule: NEVER silently fall back to is_current. If no year resolves, throw.
 // This prevents accidentally writing 2026 data into 2027 (or vice versa).
+//
+// Updated: 2026-12-23
+//   - getOperationalYear: removed date-range filter (start_date/end_date).
+//     Operational year is determined solely by is_current=true + is_active=true.
+//     Date range is used for fee-structure effective dates, not year visibility.
 //
 // Created: 2026-10-20
 // Part of: Phase 2 — read-path year isolation
@@ -46,8 +51,15 @@ function todayISO(): string {
 // ─────────────────────────────────────────────────────────────
 // getOperationalYear
 //
-// Returns the academic year whose date range contains TODAY
-// and is marked is_current + is_active.
+// Returns the academic year marked is_current=true + is_active=true.
+//
+// NOTE: Date range (start_date/end_date) is intentionally NOT checked.
+// - Operational year visibility is controlled by is_current only.
+// - start_date/end_date are used for fee-structure effective dates,
+//   not for determining which year is "operational".
+// - This matches the DB functions (bulk_upload_students,
+//   carry_forward_due, fn_auto_assign_fee_structure), which resolve
+//   the operational year via is_current=true only.
 //
 // Use for: attendance, fees received, class activities, exams
 // ─────────────────────────────────────────────────────────────
@@ -55,15 +67,11 @@ function todayISO(): string {
 export async function getOperationalYear(
   supabase: SupabaseClient
 ): Promise<AcademicYearRecord> {
-  const today = todayISO();
-
   const { data, error } = await supabase
     .from("academic_years")
     .select("id, year_name, start_date, end_date, is_current, is_active")
     .eq("is_current", true)
     .eq("is_active", true)
-    .lte("start_date", today)
-    .gte("end_date", today)
     .order("start_date", { ascending: false })
     .limit(2);
 
@@ -75,15 +83,14 @@ export async function getOperationalYear(
 
   if (!data || data.length === 0) {
     throw new AcademicYearResolutionError(
-      `No operational academic year found for date ${today}. ` +
-        `Ensure exactly one row in academic_years has is_current=true, ` +
-        `is_active=true, and its date range includes today.`
+      `No academic year found with is_current=true and is_active=true. ` +
+        `Ensure exactly one row in academic_years has is_current=true.`
     );
   }
 
   if (data.length > 1) {
     throw new AcademicYearResolutionError(
-      `Multiple operational academic years found for date ${today}: ` +
+      `Multiple academic years found with is_current=true: ` +
         data.map((y) => y.year_name).join(", ") +
         `. Only one year should be is_current=true.`
     );

@@ -38,6 +38,7 @@ export interface StudentAdmissionData {
   father_nid_no?: string
   mother_nid_no?: string
   fee_structure_id?: string // ✅ নতুন ফিল্ড যোগ করা হলো
+  student_photo_url?: string | null;
 }
 
 function getClassInitial(className: string): string {
@@ -135,7 +136,7 @@ export async function submitAdmission(data: StudentAdmissionData) {
       mothers_contact: data.mothers_contact || null,
       email: data.email || null,
       whatsapp: data.whatsapp || null,
-      student_photo_url: null,
+      student_photo_url: data.student_photo_url || null,
       father_nid_no: data.father_nid_no || null,
       mother_nid_no: data.mother_nid_no || null,
       status: 'active',

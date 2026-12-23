@@ -10,7 +10,6 @@ import {
   ArrowLeft,
   User,
   Briefcase,
-  Camera,
   ChevronRight,
   ChevronLeft,
   Save,
@@ -28,7 +27,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
   Card,
   CardContent,
@@ -44,9 +42,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { ResponsiveLayout } from "@/components/layout/responsive-layout";
-import { createStaff, getSalaryCategories } from "@/lib/api/staff";
+import { createStaff, getSalaryCategories, updateStaffPhoto } from "@/lib/api/staff";
+import { PhotoUpload } from "@/components/PhotoUpload";
 import { useToastStore } from "@/store/useStore";
-import { createClient } from "@/lib/supabase/client";
 
 const staffSchema = z.object({
   name: z.string().min(2, "Name is required"),
@@ -141,8 +139,7 @@ export default function NewStaffPage() {
   const [salaryCategories, setSalaryCategories] = useState<any[]>([]);
   const [designationOptions, setDesignationOptions] = useState<{ name: string; salary_category_id: string }[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [photoFile, setPhotoFile] = useState<File | null>(null);
-  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
+  const [photoUrl, setPhotoUrl] = useState<string | null>(null);
   const [districts, setDistricts] = useState<any[]>([]);
   const [policeStations, setPoliceStations] = useState<any[]>([]);
   const [postOffices, setPostOffices] = useState<any[]>([]);
@@ -266,41 +263,7 @@ export default function NewStaffPage() {
     }, 100);
   };
 
-  const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      if (file.size > 2 * 1024 * 1024) {
-        addToast({ type: "error", title: "Error", message: "Photo size must be less than 2MB" });
-        return;
-      }
-      setPhotoFile(file);
-      setPhotoPreview(URL.createObjectURL(file));
-    }
-  };
-
-  const uploadPhoto = async (staffId: string): Promise<string | null> => {
-    if (!photoFile) return null;
-    const supabase = createClient();
-    const fileExt = photoFile.name.split(".").pop();
-    const fileName = `${staffId}/photo_${Date.now()}.${fileExt}`;
-    const { error } = await supabase.storage.from("staff-documents").upload(fileName, photoFile);
-    if (error) {
-      console.error("Upload error:", error);
-      return null;
-    }
-    const { data: { publicUrl } } = supabase.storage.from("staff-documents").getPublicUrl(fileName);
-
-    const { error: updateError } = await supabase
-      .from('staff')
-      .update({ photo_url: publicUrl })
-      .eq('id', staffId);
-
-    if (updateError) {
-      console.error("Update error:", updateError);
-      return null;
-    }
-    return publicUrl;
-  };
+  
 
   const onFormSubmit = async (data: StaffFormData) => {
     setIsSubmitting(true);
@@ -349,8 +312,11 @@ export default function NewStaffPage() {
         salary_category_id: data.salary_category_id,
       });
 
-      if (result?.data?.id && photoFile) {
-        await uploadPhoto(result.data.id);
+      if (result?.data?.id && photoUrl) {
+        const photoResult = await updateStaffPhoto(result.data.id, photoUrl);
+        if (!photoResult.success) {
+          addToast({ type: "warning", title: "Photo Not Updated", message: "Staff added but photo could not be updated." });
+        }
       }
 
       addToast({ type: "success", title: "Success", message: `${data.name} has been added successfully.` });
@@ -424,21 +390,14 @@ export default function NewStaffPage() {
 
           <div className="px-5 pb-5 pt-0 relative flex flex-col md:flex-row items-center md:items-end justify-between gap-4 -mt-8 sm:-mt-10">
             <div className="flex flex-col md:flex-row items-center md:items-end gap-4 text-center md:text-left">
-              <div className="relative group">
-                <Avatar className="h-18 w-18 sm:h-20 sm:w-20 rounded-2xl border-4 border-white dark:border-gray-900 shadow-xl bg-white dark:bg-gray-800 transition-transform duration-300 group-hover:scale-105">
-                  {photoPreview && <AvatarImage src={photoPreview} className="object-cover" />}
-                  <AvatarFallback className="rounded-2xl bg-slate-100 dark:bg-gray-800 text-gray-400">
-                    <User className="h-8 w-8" />
-                  </AvatarFallback>
-                </Avatar>
-                <label 
-                  htmlFor="photo-upload" 
-                  className="absolute -bottom-1 -right-1 p-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl shadow-lg cursor-pointer transition-all duration-200 hover:scale-110 border-2 border-white dark:border-gray-900"
-                >
-                  <Camera className="h-3.5 w-3.5" />
-                  <input id="photo-upload" type="file" accept="image/*" className="hidden" onChange={handlePhotoChange} />
-                </label>
-              </div>
+<PhotoUpload
+                key={photoUrl ?? "none"}
+                value={photoUrl}
+                onChange={setPhotoUrl}
+                bucket="staff-documents"
+                folder="staff/"
+                maxSizeMB={2}
+              />
 
               <div className="space-y-0.5 mb-1">
                 <h1 className="text-xl sm:text-2xl font-extrabold text-gray-900 dark:text-white flex items-center justify-center md:justify-start gap-2">

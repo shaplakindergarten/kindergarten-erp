@@ -5,7 +5,7 @@ import { useRouter, useParams } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { ArrowLeft, Save, User, Briefcase, Contact, Banknote, MapPin, Camera, X } from "lucide-react";
+import { ArrowLeft, Save, User, Briefcase, Contact, Banknote, MapPin, Camera } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -29,15 +29,8 @@ import {
 } from "@/components/ui/select";
 import { ResponsiveLayout } from "@/components/layout/responsive-layout";
 import { getStaffById, updateStaff, getSalaryCategories, updateStaffPhoto } from "@/lib/api/staff";
+import { PhotoUpload } from "@/components/PhotoUpload";
 import { useToastStore } from "@/store/useStore";
-import { createClient } from "@/lib/supabase/client";
-
-// ✅ Singleton Supabase client
-const supabase = createClient();
-
-// ✅ Constants
-const ALLOWED_FILE_TYPES = ['image/jpeg', 'image/png', 'image/jpg', 'image/webp'];
-const MAX_FILE_SIZE = 2 * 1024 * 1024; // 2MB
 
 const staffEditSchema = z.object({
   name: z.string().min(2, "Name is required"),
@@ -121,9 +114,7 @@ export default function EditStaffPage() {
   const [loadingData, setLoadingData] = useState(true);
   const [salaryCategories, setSalaryCategories] = useState<{ id: string; name: string; basic: number }[]>([]);
   const [designationOptions, setDesignationOptions] = useState<string[]>([]);
-  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
-  const [selectedPhoto, setSelectedPhoto] = useState<File | null>(null);
-  const [uploading, setUploading] = useState(false);
+  const [photoUrl, setPhotoUrl] = useState<string | null>(null);
   const [photoDialogOpen, setPhotoDialogOpen] = useState(false);
   const [activeTab, setActiveTab] = useState("basic");
   const addToast = useToastStore((state) => state.addToast);
@@ -148,15 +139,6 @@ export default function EditStaffPage() {
 
   const currentStatus = watchedValues.status;
   const selectedSalaryCategoryId = watchedValues.salary_category_id;
-
-  // ✅ Cleanup photo preview on unmount
-  useEffect(() => {
-    return () => {
-      if (photoPreview) {
-        URL.revokeObjectURL(photoPreview);
-      }
-    };
-  }, [photoPreview]);
 
   // ✅ Unmount safe
   useEffect(() => {
@@ -212,7 +194,7 @@ export default function EditStaffPage() {
           setValue("salary_category_id", staffData.salary_category_id || "");
           setValue("status", staffData.status || "active");
           
-          setPhotoPreview(staffData.photo_url || null);
+          setPhotoUrl(staffData.photo_url || null);
         } else {
           if (isMounted.current) {
             addToast({ type: "error", title: "Not Found", message: "Staff member not found." });
@@ -243,79 +225,14 @@ export default function EditStaffPage() {
     }
   }, [watchedValues.designation, salaryCategories, watchedValues.salary_category_id, setValue]);
 
-  // ✅ File upload with safety checks
-  const handlePhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      // Check file type
-      if (!ALLOWED_FILE_TYPES.includes(file.type)) {
-        addToast({ 
-          type: "error", 
-          title: "Error", 
-          message: "Please upload a valid image file (JPG, PNG, WEBP)" 
-        });
-        e.target.value = '';
-        return;
-      }
-      
-      // Check file size
-      if (file.size > MAX_FILE_SIZE) {
-        addToast({ 
-          type: "error", 
-          title: "Error", 
-          message: "Photo size must be less than 2MB" 
-        });
-        e.target.value = '';
-        return;
-      }
-      
-      // Cleanup previous preview
-      if (photoPreview) {
-        URL.revokeObjectURL(photoPreview);
-      }
-      
-      setSelectedPhoto(file);
-      setPhotoPreview(URL.createObjectURL(file));
-    }
-  };
-
-  const handlePhotoUpload = async () => {
-    if (!selectedPhoto || !staffId) return;
-
-    setUploading(true);
-    try {
-      const fileExt = selectedPhoto.name.split(".").pop();
-      const fileName = `${staffId}/photo_${Date.now()}.${fileExt}`;
-
-      const { error: uploadError } = await supabase.storage
-        .from("staff-documents")
-        .upload(fileName, selectedPhoto, { upsert: true });
-
-      if (uploadError) throw uploadError;
-
-      const { data: { publicUrl } } = supabase.storage
-        .from("staff-documents")
-        .getPublicUrl(fileName);
-
-      const result = await updateStaffPhoto(staffId, publicUrl);
-
-      if (result.success) {
-        setPhotoPreview(publicUrl);
-        addToast({ type: "success", title: "Success", message: "Photo updated successfully." });
-        setPhotoDialogOpen(false);
-        // Cleanup
-        if (photoPreview) {
-          URL.revokeObjectURL(photoPreview);
-        }
-        setSelectedPhoto(null);
-      } else {
-        addToast({ type: "error", title: "Upload Failed", message: result.error || "Failed to update photo." });
-      }
-    } catch (err) {
-      console.error("Failed to upload photo:", err);
-      addToast({ type: "error", title: "Error", message: "An unexpected error occurred." });
-    } finally {
-      setUploading(false);
+  const handlePhotoUploaded = async (url: string) => {
+    setPhotoUrl(url);
+    const result = await updateStaffPhoto(staffId, url);
+    if (result.success) {
+      addToast({ type: "success", title: "Success", message: "Photo updated successfully." });
+      setPhotoDialogOpen(false);
+    } else {
+      addToast({ type: "error", title: "Upload Failed", message: result.error || "Failed to update photo." });
     }
   };
 
@@ -397,7 +314,7 @@ export default function EditStaffPage() {
         <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-md p-6 transition-all hover:shadow-lg border border-gray-200 dark:border-gray-700">
           <div className="flex items-center gap-6 flex-wrap">
             <Avatar className="h-24 w-24 border-4 border-indigo-200 dark:border-indigo-800 shadow-lg transition-transform hover:scale-105 duration-300">
-              {photoPreview && <AvatarImage src={photoPreview} />}
+              {photoUrl && <AvatarImage src={photoUrl} />}
               <AvatarFallback className="text-2xl bg-gradient-to-r from-indigo-500 to-purple-600 text-white">
                 {getInitials(watchedValues.name)}
               </AvatarFallback>
@@ -414,51 +331,18 @@ export default function EditStaffPage() {
                     <DialogTitle className="dark:text-gray-100">Update Staff Photo</DialogTitle>
                     <DialogDescription className="dark:text-gray-400">Choose a new photo for the staff member</DialogDescription>
                   </DialogHeader>
-                  <div className="space-y-4">
-                    <div className="flex justify-center">
-                      {photoPreview ? (
-                        <div className="relative">
-                          <img src={photoPreview} alt="Preview" className="h-40 w-40 object-cover rounded-full" />
-                          <Button 
-                            variant="ghost" 
-                            size="icon" 
-                            className="absolute -top-2 -right-2 h-6 w-6 rounded-full bg-red-500 text-white hover:bg-red-600"
-                            onClick={() => {
-                              if (photoPreview) {
-                                URL.revokeObjectURL(photoPreview);
-                              }
-                              setSelectedPhoto(null);
-                              setPhotoPreview(null);
-                            }}
-                          >
-                            <X className="h-3 w-3" />
-                          </Button>
-                        </div>
-                      ) : (
-                        <div className="h-40 w-40 rounded-full bg-gray-100 dark:bg-gray-800 flex items-center justify-center">
-                          <Camera className="h-12 w-12 text-gray-400 dark:text-gray-500" />
-                        </div>
-                      )}
-                    </div>
-                    <div>
-                      <Label htmlFor="photo" className="dark:text-gray-300">Choose Photo</Label>
-                      <Input id="photo" type="file" accept="image/*" onChange={handlePhotoSelect} className="mt-1 rounded-xl bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 dark:text-gray-100" />
-                      <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">JPG, PNG, WEBP (max 2MB)</p>
-                    </div>
-                    <div className="flex justify-end gap-2">
-                      <Button variant="outline" onClick={() => setPhotoDialogOpen(false)} className="rounded-xl border border-gray-300 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-800">Cancel</Button>
-                      <Button 
-                        onClick={handlePhotoUpload} 
-                        disabled={!selectedPhoto || uploading} 
-                        className="rounded-xl bg-gradient-to-r from-indigo-500 to-purple-600 hover:shadow-lg transition-all text-white"
-                      >
-                        {uploading ? "Uploading..." : "Upload Photo"}
-                      </Button>
-                    </div>
+                  <div className="py-4">
+                    <PhotoUpload
+                      key={photoUrl ?? "none"}
+                      value={photoUrl}
+                      onChange={handlePhotoUploaded}
+                      bucket="staff-documents"
+                      folder="staff/"
+                      maxSizeMB={2}
+                    />
                   </div>
                 </DialogContent>
               </Dialog>
-              <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">JPG, PNG, WEBP (max 2MB)</p>
             </div>
           </div>
         </div>
