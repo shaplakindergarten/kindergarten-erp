@@ -14,7 +14,7 @@ export async function GET() {
 
     if (error) {
       console.error('Database error:', error)
-      return NextResponse.json([])
+      return NextResponse.json({ error: error.message }, { status: 500 })
     }
 
     return NextResponse.json(data || [])
@@ -73,6 +73,13 @@ export async function PUT(request: NextRequest) {
     if (!id) {
       return NextResponse.json(
         { error: 'ID required' },
+        { status: 400 }
+      )
+    }
+
+    if (!title || !content) {
+      return NextResponse.json(
+        { error: 'Title and content required' },
         { status: 400 }
       )
     }

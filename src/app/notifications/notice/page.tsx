@@ -41,6 +41,7 @@ export default function NoticeBoardPage() {
   const [loading, setLoading] = useState(true)
   const [modalOpen, setModalOpen] = useState(false)
   const [editingNotice, setEditingNotice] = useState<Notice | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<Notice | null>(null)
   const [formData, setFormData] = useState({
     title: '',
     content: '',
@@ -116,26 +117,20 @@ export default function NoticeBoardPage() {
   }
 
   const handleDelete = async (id: string) => {
-    if (!confirm("Are you sure you want to delete this notice?")) return
     try {
       const response = await fetch(`/api/notifications/notice/${id}`, { method: 'DELETE' })
       if (!response.ok) throw new Error('Failed to delete')
       addToast({ type: 'success', title: 'Deleted', message: 'Notice deleted.' })
+      setDeleteTarget(null)
       loadData()
     } catch (err) {
       console.error("Failed to delete notice:", err)
       addToast({ type: 'error', title: 'Failed', message: 'Failed to delete notice.' })
+      setDeleteTarget(null)
     }
   }
 
-  const sampleNotices: Notice[] = [
-    { id: "1", title: "Summer Vacation", content: "School will remain closed from June 1-30 for summer vacation.", type: "holiday", pinned: true, created_at: "2024-05-15" },
-    { id: "2", title: "Parent-Teacher Meeting", content: "PTM scheduled for June 10, 2024. All parents are requested to attend.", type: "event", pinned: false, created_at: "2024-05-20" },
-    { id: "3", title: "Fee Payment Reminder", content: "Last date for fee payment is June 30. Late fee will be charged after deadline.", type: "general", pinned: false, created_at: "2024-05-25" },
-  ]
-
-  const displayNotices = notices.length > 0 ? notices : sampleNotices
-  const sortedNotices = [...displayNotices].sort((a, b) => {
+  const sortedNotices = [...notices].sort((a, b) => {
     if (a.pinned && !b.pinned) return -1
     if (!a.pinned && b.pinned) return 1
     return new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
@@ -173,6 +168,12 @@ export default function NoticeBoardPage() {
           <div className="flex items-center justify-center h-64">
             <Loader2 className="h-8 w-8 animate-spin text-primary" />
           </div>
+        ) : sortedNotices.length === 0 ? (
+          <Card>
+            <CardContent className="p-12 text-center">
+              <p className="text-text-muted">No notices yet. Click Add Notice to create one.</p>
+            </CardContent>
+          </Card>
         ) : (
           <div className="space-y-4">
             {sortedNotices.map((notice) => (
@@ -194,7 +195,7 @@ export default function NoticeBoardPage() {
                       <Button size="sm" variant="ghost" onClick={() => handleOpenModal(notice)}>
                         <Edit className="h-4 w-4" />
                       </Button>
-                      <Button size="sm" variant="ghost" onClick={() => handleDelete(notice.id)}>
+                      <Button size="sm" variant="ghost" onClick={() => setDeleteTarget(notice)}>
                         <Trash2 className="h-4 w-4 text-error" />
                       </Button>
                     </div>
@@ -259,6 +260,26 @@ export default function NoticeBoardPage() {
             <Button variant="outline" onClick={() => setModalOpen(false)}>Cancel</Button>
             <Button onClick={handleSubmit} disabled={!formData.title || !formData.content}>
               {editingNotice ? "Update" : "Publish"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!deleteTarget} onOpenChange={(open) => !open && setDeleteTarget(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete Notice</DialogTitle>
+            <DialogDescription>
+              Are you sure you want to delete &ldquo;{deleteTarget?.title}&rdquo;? This action cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleteTarget(null)}>Cancel</Button>
+            <Button
+              variant="destructive"
+              onClick={() => deleteTarget && handleDelete(deleteTarget.id)}
+            >
+              Delete
             </Button>
           </DialogFooter>
         </DialogContent>

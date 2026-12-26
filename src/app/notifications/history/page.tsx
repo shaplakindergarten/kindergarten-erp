@@ -32,22 +32,20 @@ export default function NotificationHistoryPage() {
   async function loadData() {
     try {
       const res = await fetch('/api/notifications')
+      if (!res.ok) {
+        setNotifications([])
+        return
+      }
       const data = await res.json()
-      setNotifications(data || [])
+      setNotifications(Array.isArray(data) ? data : [])
     } catch (err) {
       console.error("Failed to load notifications:", err)
+      setNotifications([])
     } finally {
       setLoading(false)
     }
   }
 
-  const sampleNotifications: Notification[] = [
-    { id: "1", type: "general", title: "Fee Reminder", message: "Please pay the monthly fee before the deadline.", recipient_type: "all", sent_at: "2024-05-20", created_at: "2024-05-20" },
-    { id: "2", type: "attendance", title: "Attendance Report", message: "Monthly attendance report is now available.", recipient_type: "parent", sent_at: "2024-05-15", created_at: "2024-05-15" },
-    { id: "3", type: "result", title: "Results Published", message: "Term exam results have been published.", recipient_type: "student", sent_at: "2024-05-10", created_at: "2024-05-10" },
-  ]
-
-  const displayNotifications = notifications.length > 0 ? notifications : sampleNotifications
   const typeColors: Record<string, string> = {
     general: 'bg-blue-100 text-blue-700',
     due: 'bg-orange-100 text-orange-700',
@@ -74,7 +72,7 @@ export default function NotificationHistoryPage() {
           <div className="flex items-center justify-center h-64">
             <Loader2 className="h-8 w-8 animate-spin text-primary" />
           </div>
-        ) : displayNotifications.length === 0 ? (
+        ) : notifications.length === 0 ? (
           <Card>
             <CardContent className="p-12 text-center">
               <Bell className="h-12 w-12 mx-auto text-text-muted mb-4" />
@@ -83,7 +81,7 @@ export default function NotificationHistoryPage() {
           </Card>
         ) : (
           <div className="space-y-4">
-            {displayNotifications.map((notification) => (
+            {notifications.map((notification) => (
               <Card key={notification.id} className="hover:shadow-lg transition-shadow">
                 <CardContent className="p-6">
                   <div className="flex items-start justify-between gap-4">

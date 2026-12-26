@@ -50,6 +50,7 @@ export async function POST(request: Request) {
         status: 'sent',
         sent_at: new Date().toISOString(),
         created_at: new Date().toISOString(),
+        channel: type === 'sms' || type === 'whatsapp' || type === 'email' ? type : 'general',
       })
       .select()
       .single()

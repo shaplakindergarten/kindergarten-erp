@@ -52,13 +52,24 @@ export default function NotificationsPage() {
   async function loadData() {
     try {
       const [statsRes, notificationsRes] = await Promise.all([
-        fetch('/api/notifications/stats').then(r => r.json()),
-        fetch('/api/notifications').then(r => r.json()),
+        fetch('/api/notifications/stats'),
+        fetch('/api/notifications'),
       ])
-      setStats(statsRes)
-      setRecentActivity((notificationsRes || []).slice(0, 5))
+
+      if (!statsRes.ok || !notificationsRes.ok) {
+        setStats({ totalSms: 0, totalWhatsapp: 0, totalEmail: 0, pending: 0, todaySent: 0, failed: 0 })
+        setRecentActivity([])
+        return
+      }
+
+      const stats = await statsRes.json()
+      const notifications = await notificationsRes.json()
+      setStats(stats)
+      setRecentActivity(Array.isArray(notifications) ? notifications.slice(0, 5) : [])
     } catch (err) {
       console.error("Failed to load data:", err)
+      setStats({ totalSms: 0, totalWhatsapp: 0, totalEmail: 0, pending: 0, todaySent: 0, failed: 0 })
+      setRecentActivity([])
     } finally {
       setLoading(false)
     }
