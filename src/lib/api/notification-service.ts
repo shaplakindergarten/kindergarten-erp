@@ -25,14 +25,81 @@ export interface ChannelProvider {
   isConfigured(): boolean
 }
 
+export function normalizeBdPhone(phone: string): string | null {
+  if (!phone) return null
+
+  let digits = phone.replace(/\D/g, "")
+
+  if (digits.startsWith("00")) digits = digits.slice(2)
+  if (digits.startsWith("880")) digits = digits.slice(3)
+  else if (digits.startsWith("0")) digits = digits.slice(1)
+
+  if (digits.startsWith("880")) digits = digits.slice(3)
+
+  if (/^1\d{9}$/.test(digits)) return `880${digits}`
+  return null
+}
+
 class SmsProvider implements ChannelProvider {
   isConfigured(): boolean {
-    return false
+    return Boolean(process.env.SMSNETBD_API_KEY)
   }
 
   async send(msg: NotificationMessage): Promise<NotificationResult> {
-    await saveHistory(msg, 'pending')
-    return { success: false, channel: msg.channel, error: 'SMS gateway not configured' }
+    if (!this.isConfigured()) {
+      return { success: false, channel: msg.channel, error: 'SMS gateway not configured' }
+    }
+
+    if (!msg.guardian_mobile) {
+      return { success: false, channel: msg.channel, error: 'No phone number' }
+    }
+
+    const normalizedPhone = normalizeBdPhone(msg.guardian_mobile)
+    if (!normalizedPhone) {
+      return { success: false, channel: msg.channel, error: 'Invalid phone number' }
+    }
+
+    const apiKey = process.env.SMSNETBD_API_KEY
+    if (!apiKey) {
+      return { success: false, channel: msg.channel, error: 'SMS gateway not configured' }
+    }
+
+    try {
+      const response = await fetch('https://api.sms.net.bd/sendsms', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          api_key: apiKey,
+          msg: msg.message,
+          to: normalizedPhone,
+        }),
+      })
+
+      const data = await response.json().catch(() => null)
+
+      if (!response.ok || !data || data.error !== 0) {
+        await saveHistory(msg, 'failed')
+        return { success: false, channel: 'sms', error: data?.msg || 'SMS send failed' }
+      }
+
+      await saveHistory(msg, 'sent')
+      const requestId = data.data?.request_id
+
+      return {
+        success: true,
+        channel: 'sms',
+        message_id: requestId != null ? String(requestId) : undefined,
+      }
+    } catch (error) {
+      await saveHistory(msg, 'failed')
+      return {
+        success: false,
+        channel: 'sms',
+        error: error instanceof Error ? error.message : 'SMS send failed',
+      }
+    }
   }
 }
 

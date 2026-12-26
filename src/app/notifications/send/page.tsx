@@ -28,6 +28,42 @@ export default function SendNotificationPage() {
   const addToast = useToastStore((state) => state.addToast)
 
   const handleSubmit = async () => {
+    const isBulk = formData.recipientType === 'bulk'
+
+    if (isBulk) {
+      if (!formData.message.trim()) return
+
+      setLoading(true)
+      try {
+        const response = await fetch('/api/notifications/send-bulk-sms', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: formData.message }),
+        })
+
+        if (!response.ok) {
+          const error = await response.json()
+          throw new Error(error.error || 'Failed to send')
+        }
+
+        const data = await response.json()
+        const sentCount = data?.sent ?? 0
+        addToast({
+          type: 'success',
+          title: 'Sent',
+          message: `${sentCount} জনকে SMS পাঠানো হয়েছে`,
+        })
+        setFormData({ type: 'general', title: '', message: '', recipientType: 'all' })
+      } catch (err) {
+        console.error("Failed to send bulk SMS:", err)
+        addToast({ type: 'error', title: 'Failed', message: err instanceof Error ? err.message : 'Failed to send bulk SMS.' })
+      } finally {
+        setLoading(false)
+      }
+
+      return
+    }
+
     if (!formData.title || !formData.message) return
 
     setLoading(true)
@@ -86,6 +122,7 @@ export default function SendNotificationPage() {
                   <SelectItem value="all">All</SelectItem>
                   <SelectItem value="student">Students</SelectItem>
                   <SelectItem value="staff">Staff</SelectItem>
+                  <SelectItem value="bulk">All Students (SMS)</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -103,14 +140,16 @@ export default function SendNotificationPage() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-2">
-              <Label>Title</Label>
-              <Input
-                placeholder="Notification title"
-                value={formData.title}
-                onChange={(e) => setFormData({ ...formData, title: e.target.value })}
-              />
-            </div>
+            {formData.recipientType !== 'bulk' && (
+              <div className="space-y-2">
+                <Label>Title</Label>
+                <Input
+                  placeholder="Notification title"
+                  value={formData.title}
+                  onChange={(e) => setFormData({ ...formData, title: e.target.value })}
+                />
+              </div>
+            )}
             <div className="space-y-2">
               <Label>Message</Label>
               <textarea
@@ -120,13 +159,17 @@ export default function SendNotificationPage() {
                 onChange={(e) => setFormData({ ...formData, message: e.target.value })}
               />
             </div>
-            <Button onClick={handleSubmit} disabled={loading || !formData.title || !formData.message} className="w-full">
+            <Button
+              onClick={handleSubmit}
+              disabled={loading || (formData.recipientType === 'bulk' ? !formData.message.trim() : !formData.title || !formData.message)}
+              className="w-full"
+            >
               {loading ? (
                 <Loader2 className="h-4 w-4 mr-2 animate-spin" />
               ) : (
                 <Send className="h-4 w-4 mr-2" />
               )}
-              Send Notification
+              {formData.recipientType === 'bulk' ? 'Send SMS' : 'Send Notification'}
             </Button>
           </CardContent>
         </Card>
