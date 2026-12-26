@@ -28,9 +28,9 @@ export async function GET() {
     const failed = all.filter(n => n.status === 'failed').length
 
     // Today's sent
-    const todaySent = all.filter(n => {
+    const todaySent = all.filter((n) => {
       const sentDate = n.sent_at || n.created_at
-      return sentDate && sentDate.startsWith(today)
+      return sentDate?.startsWith(today) && n.status === 'sent'
     }).length
 
     return NextResponse.json({

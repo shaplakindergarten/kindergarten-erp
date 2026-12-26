@@ -4,7 +4,15 @@ import { NextRequest, NextResponse } from 'next/server'
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json()
-    const { type, title, message, recipientType } = body
+    const {
+      type,
+      title,
+      message,
+      recipientType,
+      recipientId: recipientIdFromBody,
+      recipient_id: recipientIdFromColumn,
+    } = body
+    const recipientId = recipientIdFromBody ?? recipientIdFromColumn ?? null
 
     if (!title || !message) {
       return NextResponse.json(
@@ -22,6 +30,7 @@ export async function POST(request: NextRequest) {
         title,
         message,
         recipient_type: recipientType,
+        recipient_id: recipientId,
         sent_at: new Date().toISOString(),
         channel: type === 'sms' || type === 'whatsapp' || type === 'email' ? type : 'general',
       })

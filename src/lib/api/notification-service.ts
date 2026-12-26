@@ -71,7 +71,7 @@ const providers: Record<NotificationChannel, ChannelProvider> = {
 
 async function saveHistory(msg: NotificationMessage, status: string): Promise<void> {
   const supabase = await createClient()
-  await supabase
+  const { error } = await supabase
     .from('notification_history')
     .insert({
       student_id: msg.student_id || null,
@@ -81,6 +81,10 @@ async function saveHistory(msg: NotificationMessage, status: string): Promise<vo
       status,
       created_at: new Date().toISOString(),
     })
+
+  if (error) {
+    console.error('Failed to save notification history:', error)
+  }
 }
 
 export async function sendNotification(msg: NotificationMessage): Promise<NotificationResult> {
@@ -107,7 +111,7 @@ export async function sendReminder(params: {
   const channels: NotificationChannel[] = ['whatsapp', 'sms', 'email']
 
   for (const channel of channels) {
-    const msg = buildReminderMessage(params)
+    const msg = buildReminderMessage(params, channel)
     const result = await sendNotification(msg)
     results.push(result)
   }
@@ -126,7 +130,9 @@ function buildReminderMessage(params: {
   due_amount?: number
   attendance_date?: string
   exam_name?: string
-}): NotificationMessage {
+  },
+  channel: NotificationChannel,
+): NotificationMessage {
   const studentName = params.student_name || 'Student'
 
   let title = ''
@@ -161,7 +167,7 @@ function buildReminderMessage(params: {
     guardian_email: params.guardian_email,
     title,
     message,
-    channel: 'whatsapp',
+    channel,
     type: params.reminder_type === 'notice' || params.reminder_type === 'general' ? 'general' : params.reminder_type,
   }
 }

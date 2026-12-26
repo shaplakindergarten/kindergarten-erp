@@ -29,7 +29,15 @@ export async function GET() {
 export async function POST(request: Request) {
   try {
     const body = await request.json()
-    const { type, title, message, recipientType = 'all' } = body
+    const {
+      type,
+      title,
+      message,
+      recipientType = 'all',
+      recipientId: recipientIdFromBody,
+      recipient_id: recipientIdFromColumn,
+    } = body
+    const recipientId = recipientIdFromBody ?? recipientIdFromColumn ?? null
 
     if (!title || !message) {
       return NextResponse.json(
@@ -47,6 +55,7 @@ export async function POST(request: Request) {
         title,
         message,
         recipient_type: recipientType,
+        recipient_id: recipientId,
         status: 'sent',
         sent_at: new Date().toISOString(),
         created_at: new Date().toISOString(),
