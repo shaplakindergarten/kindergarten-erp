@@ -793,7 +793,7 @@ export default function DashboardPage() {
   useEffect(() => {
     const loadNotices = async () => {
       try {
-        const res = await fetch("/api/notifications/notice");
+        const res = await fetch("/api/notifications/notice", { cache: "no-store" });
         const data = await res.json();
         setNotices(Array.isArray(data) ? data.slice(0, 3) : []);
       } catch (err) {
@@ -808,6 +808,8 @@ export default function DashboardPage() {
       }
     };
     loadNotices();
+    const interval = setInterval(loadNotices, 30000);
+    return () => clearInterval(interval);
   }, []);
 
   useEffect(() => {
