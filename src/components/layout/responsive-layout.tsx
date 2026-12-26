@@ -402,6 +402,12 @@ const navigation: NavItem[] = [
     roles: ["student"],
   },
   {
+    title: "নোটিশ বোর্ড",
+    href: "/my-notices",
+    icon: <Megaphone className="h-5 w-5" />,
+    roles: ["student"],
+  },
+  {
     title: "আমার ফলাফল",
     href: "/my-results",
     icon: <Award className="h-5 w-5" />,
@@ -439,6 +445,7 @@ const menuColors: Record<string, string> = {
   Reports: "from-purple-500 to-purple-600",
   "Landing Page": "from-fuchsia-500 to-pink-600",
   "আমার প্রোফাইল": "from-sky-500 to-blue-600",
+  "নোটিশ বোর্ড": "from-violet-500 to-purple-600",
   "আমার ফলাফল": "from-purple-500 to-indigo-600",
   "আমার হাজিরা": "from-emerald-500 to-teal-600",
   "আমার ফি": "from-amber-500 to-orange-600",
