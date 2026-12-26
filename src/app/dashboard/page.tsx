@@ -383,6 +383,7 @@ export type StudentSummary = {
   boys: number;
   girls: number;
   total: number;
+  numeric_order?: number;
 };
 
 const ChartHeader = ({
@@ -632,6 +633,7 @@ export default function DashboardPage() {
   const [studentsSummary, setStudentsSummary] = useState<StudentSummary[]>([]);
   const [summaryLoading, setSummaryLoading] = useState(true);
   const [classesMap, setClassesMap] = useState<Map<string, string>>(new Map());
+  const [classOrderMap, setClassOrderMap] = useState<Map<string, number>>(new Map());
   const [notices, setNotices] = useState<any[]>([]);
   const [noticesLoading, setNoticesLoading] = useState(true);
 
@@ -830,16 +832,20 @@ export default function DashboardPage() {
       try {
         const { data, error } = await supabase
           .from("classes")
-          .select("id, name")
+          .select("id, name, numeric_order")
+          .order("numeric_order", { ascending: true })
           .order("name", { ascending: true });
 
         if (error) throw error;
 
         const map = new Map<string, string>();
-        data?.forEach((cls: { id: string; name: string }) => {
+        const orderMap = new Map<string, number>();
+        data?.forEach((cls: { id: string; name: string; numeric_order?: number }) => {
           map.set(cls.id, cls.name);
+          orderMap.set(cls.id, cls.numeric_order ?? 999);
         });
         setClassesMap(map);
+        setClassOrderMap(orderMap);
 
         if (data) {
           setDashboardStats((prev) => ({ ...prev, totalClasses: data.length }));
@@ -982,8 +988,7 @@ export default function DashboardPage() {
           total: data.total,
         }));
 
-        const order = ["Play", "Nursery", "KG", "One", "Two", "Three", "Four", "Five"];
-        result.sort((a, b) => order.indexOf(a.class) - order.indexOf(b.class));
+        result.sort((a, b) => (classOrderMap.get(a.class_id) ?? 999) - (classOrderMap.get(b.class_id) ?? 999));
 
         setStudentsSummary(result);
       } catch (err) {
@@ -998,7 +1003,7 @@ export default function DashboardPage() {
     };
 
      loadStudentsSummary();
-   }, [classesMap, operationalYear]);
+}, [classesMap, classOrderMap, operationalYear]);
 
   useEffect(() => {
     if (classesMap.size === 0 || !operationalYear) return;
@@ -1049,8 +1054,7 @@ export default function DashboardPage() {
               total: data.total,
             }));
 
-            const order = ["Play", "Nursery", "KG", "One", "Two", "Three", "Four", "Five"];
-            result.sort((a, b) => order.indexOf(a.class) - order.indexOf(b.class));
+            result.sort((a, b) => (classOrderMap.get(a.class_id) ?? 999) - (classOrderMap.get(b.class_id) ?? 999));
 
             setStudentsSummary(result);
           } catch (err) {
@@ -1067,7 +1071,7 @@ export default function DashboardPage() {
     return () => {
       subscription.unsubscribe();
     };
-  }, [classesMap, operationalYear]);
+  }, [classesMap, classOrderMap, operationalYear]);
 
   const formatCurrency = (amount: number) => {
     if (!amount) return "৳ 0";
